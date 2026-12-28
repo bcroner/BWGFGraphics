@@ -1,17 +1,28 @@
 name: BWGFGraphics CI
+
 on:
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+
 jobs:
-  build-and-verify:
-    runs-on: ubuntu-latest
+  build-and-test:
+    strategy:
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
+
     steps:
-      - uses: actions/checkout@v5
-      - name: Build & Verify Clean-Slate RISC Graphics & BriansDB DDG Adapter
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j
+
+      - name: Run Shader Compiler & 3D Reference Demo
         run: |
-          mkdir -p build && cd build
-          cmake .. -DCMAKE_BUILD_TYPE=Release
-          cmake --build . -j$(nproc)
-          ./bwgf_graphics_cli --self-test
+          ./build/bwgslc shaders/ddg_surface.bwgsl build/ddg_surface.bwgir
+          ./build/bwgf_demo

@@ -1,14 +1,17 @@
 # BWGFGraphics
 
-**Clean-Slate RISC Graphics Standard (`BWGF-SL` / `BWGF-IR`), Discrete Differential Geometry (DDG) & Walk-on-Spheres Ray-Tracing Runtime**
+**BWGFGraphics** is a zero-overhead C++20 low-level graphics API, shader language (`bwgsl`), IR bytecode compiler (`bwgslc`), and CPU reference rasterizer / 3D BVH ray-tracer built natively for `BWGFGPU`, `BriansOmnibus`, and `BriansTriadOS`.
 
-`BWGFGraphics` replaces legacy rasterization boilerplate with a 32-bit fixed-width RISC graphics instruction set (`DDG.COTAN`, `DDG.LAPLACE`, `DDG.CURV`, `RAY.TRACE`, `RAY.DIFF`, `WOS.STEP`, `LD.BINDLESS`) and native [BriansDB](https://github.com) (`.bdb` / `BDB1`) delta-compressed manifold serialization.
+## Key Features
+- **BWGSL Shading Language & Bytecode Compiler (`bwgslc`)**: Compiles `.bwgsl` shaders with native Discrete Differential Geometry (`ddg_vertex`, `ddg_halfedge`, `ddg_face`), ray-tracing (`accel_struct`, `ray_desc`), and `BriansDB` (`BDB1` / IGDC) hardware decompression intrinsics into flat `BWGI` bytecode.
+- **Zero-Translation C++20 Host Runtime (`bwgf.hpp`)**: Explicit resource barriers, multi-queue command lists (`Graphics`, `Compute`, `RayTrace`, `DMACopy`), and direct `BriansDBDMADescriptor` streaming.
+- **Half-Edge DDG Geometry & 3D BVH Engine (`bwgf_scene3d.hpp`)**: Computes discrete cotangent Laplacian mean curvature normals ($H\mathbf{n}$) and angle-defect Gaussian curvature ($K$), builds 3D Bounding Volume Hierarchies, and loads `.obj` and `.bdb` (`BDB1`) meshes.
+- **Reference Software Rasterizer & Ray-Tracer (`bwgf_ref_backend.hpp`)**: Executes `BWGI` bytecode on the CPU with perspective Z-buffered triangle rasterization and BVH ray-tracing with shadow rays and Fresnel reflections.
 
-## Build & Verify
-
+## Build & Run
 ```bash
-mkdir -p build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-cmake --build . -j
-./bwgf_graphics_cli --self-test
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/bwgslc shaders/ddg_surface.bwgsl build/ddg_surface.bwgir
+./build/bwgf_demo
 ```
