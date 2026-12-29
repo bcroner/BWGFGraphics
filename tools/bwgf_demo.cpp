@@ -5,8 +5,9 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <string>
 
-int main() {
+int main(int argc, char** argv) {
     std::ifstream in("shaders/ddg_surface.bwgsl");
     if (!in) {
         std::cerr << "Could not open shaders/ddg_surface.bwgsl\n";
@@ -22,18 +23,25 @@ int main() {
     auto backend = std::make_shared<bwgf::ref::ReferenceBackend>();
     device.attach_backend(backend);
 
-    // Build 3D Displaced Icosphere Half-Edge Mesh + Compute Discrete Curvatures + Build BVH
-    auto mesh = bwgf::scene::HalfEdgeMesh::create_displaced_icosphere(3, 0.16f);
+    std::string bdb_path = (argc >= 2) ? argv[1] : "";
+    std::string out_prefix = (argc >= 3) ? argv[2] : "build/render_3d";
+
+    bwgf::scene::HalfEdgeMesh mesh = bdb_path.empty()
+        ? bwgf::scene::HalfEdgeMesh::create_displaced_icosphere(3, 0.16f)
+        : bwgf::scene::HalfEdgeMesh::load_bdb(bdb_path);
+
     uint32_t tri_count = static_cast<uint32_t>(mesh.indices.size() / 3);
-    std::cout << "[BWGF 3D] Generated Half-Edge Mesh: " << mesh.vertices.size()
-              << " vertices, " << mesh.halfedges.size() << " half-edges, "
+    std::cout << "[BWGF 3D] Loaded Half-Edge Mesh"
+              << (bdb_path.empty() ? " (Procedural Icosphere)" : (" from " + bdb_path))
+              << ": " << mesh.vertices.size() << " vertices, "
+              << mesh.halfedges.size() << " half-edges, "
               << tri_count << " triangles\n";
 
     auto mesh_handle = device.create_ddg_mesh({
         static_cast<uint32_t>(mesh.vertices.size()),
         static_cast<uint32_t>(mesh.halfedges.size()),
         tri_count,
-        true, "DisplacedIcosphere3D"
+        true, bdb_path.empty() ? "DisplacedIcosphere3D" : bdb_path
     });
     backend->register_scene_mesh(mesh_handle, std::move(mesh));
 
@@ -50,7 +58,6 @@ int main() {
     auto pso = device.create_pipeline(pso_desc);
     backend->register_pipeline(*pso);
 
-    // Pass 1: 3D Perspective Triangle Rasterizer with Z-Buffer & Blinn-Phong + DDG Curvature Shading
     auto cmd_raster = device.create_command_list(bwgf::QueueType::Graphics);
     cmd_raster->begin_render_pass(rt_raster, bwgf::INVALID_HANDLE, 0.04f, 0.05f, 0.09f, 1.0f);
     cmd_raster->set_pipeline(*pso);
@@ -59,7 +66,6 @@ int main() {
     cmd_raster->end_render_pass();
     cmd_raster->close();
 
-    // Pass 2: 3D BVH Hardware Ray-Tracing Emulation with Shadow Rays & Fresnel Reflections
     auto cmd_rt = device.create_command_list(bwgf::QueueType::RayTrace);
     cmd_rt->begin_render_pass(rt_raytrace, bwgf::INVALID_HANDLE, 0.04f, 0.05f, 0.09f, 1.0f);
     cmd_rt->set_pipeline(*pso);
@@ -71,9 +77,9 @@ int main() {
     uint64_t fence = device.submit(bwgf::QueueType::Graphics, lists);
     device.wait_idle();
 
-    backend->save_ppm(rt_raster, "build/render_3d_raster.ppm");
-    backend->save_ppm(rt_raytrace, "build/render_3d_raytrace.ppm");
-    std::cout << "[BWGF Demo] Fence #" << fence
-              << " complete -> build/render_3d_raster.ppm & build/render_3d_raytrace.ppm\n";
+    backend->save_ppm(rt_raster, out_prefix + "_raster.ppm");
+    backend->save_ppm(rt_raytrace, out_prefix + "_raytrace.ppm");
+    std::cout << "[BWGF Demo] Fence #" << fence << " complete -> "
+              << out_prefix << "_raster.ppm & " << out_prefix << "_raytrace.ppm\n";
     return 0;
 }

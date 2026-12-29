@@ -447,14 +447,57 @@ HalfEdgeMesh HalfEdgeMesh::load_bdb(const std::string& filepath) {
         throw std::runtime_error("Invalid BDB1 header in: " + filepath);
     }
 
+    uint16_t stream_type = 0;
     uint32_t vert_count = 0, tri_count = 0;
+    std::memcpy(&stream_type, buf.data() + 4, sizeof(uint16_t));
     std::memcpy(&vert_count, buf.data() + 8, sizeof(uint32_t));
     std::memcpy(&tri_count, buf.data() + 12, sizeof(uint32_t));
+
+    // Support 44-byte BDB1 DDG (0x0044) delta-encoded float32 archives from BDECAD / BWGF3DModelingTool / BriansAssetGenerator
+    if (stream_type == 0x0044u && buf.size() >= 44) {
+        size_t expected_ddg = 44 + static_cast<size_t>(vert_count) * sizeof(float) * 3
+                                 + static_cast<size_t>(tri_count) * sizeof(uint32_t) * 3;
+        if (buf.size() >= expected_ddg && vert_count > 0 && tri_count > 0) {
+            std::vector<Vec3> pos(vert_count);
+            std::vector<Vec2> uvs(vert_count);
+            std::vector<uint32_t> idx(tri_count * 3);
+
+            const uint8_t* ptr = buf.data() + 44;
+            Vec3 acc{0.0f, 0.0f, 0.0f};
+            Vec3 min_b{1e18f, 1e18f, 1e18f}, max_b{-1e18f, -1e18f, -1e18f};
+            for (uint32_t i = 0; i < vert_count; ++i) {
+                float d[3];
+                std::memcpy(d, ptr, sizeof(d));
+                ptr += sizeof(d);
+                acc.x += d[0]; acc.y += d[1]; acc.z += d[2];
+                pos[i] = acc;
+                min_b.x = std::min(min_b.x, acc.x); min_b.y = std::min(min_b.y, acc.y); min_b.z = std::min(min_b.z, acc.z);
+                max_b.x = std::max(max_b.x, acc.x); max_b.y = std::max(max_b.y, acc.y); max_b.z = std::max(max_b.z, acc.z);
+            }
+            std::memcpy(idx.data(), ptr, tri_count * sizeof(uint32_t) * 3);
+
+            // Auto-normalize large crystal lattices into unit viewing sphere for clean framing
+            Vec3 center{(min_b.x + max_b.x) * 0.5f, (min_b.y + max_b.y) * 0.5f, (min_b.z + max_b.z) * 0.5f};
+            float max_ext = std::max({max_b.x - min_b.x, max_b.y - min_b.y, max_b.z - min_b.z, 1e-4f});
+            float inv_scale = 0.75f / max_ext;
+            for (uint32_t i = 0; i < vert_count; ++i) {
+                pos[i] = {(pos[i].x - center.x) * inv_scale,
+                          (pos[i].y - center.y) * inv_scale,
+                          (pos[i].z - center.z) * inv_scale};
+                Vec3 n = normalize(pos[i]);
+                uvs[i] = {0.5f + std::atan2(n.z, n.x) / 6.283185f,
+                          0.5f - std::asin(std::clamp(n.y, -1.0f, 1.0f)) / 3.141592f};
+            }
+
+            HalfEdgeMesh mesh;
+            mesh.build_from_triangles(pos, uvs, idx);
+            return mesh;
+        }
+    }
 
     size_t expected = 16 + static_cast<size_t>(vert_count) * sizeof(float) * 3
                          + static_cast<size_t>(tri_count) * sizeof(uint32_t) * 3;
     if (buf.size() < expected || vert_count == 0 || tri_count == 0) {
-        // Fallback procedural proxy if file contains raw IGDC compressed stream without unpacked payload
         return create_displaced_icosphere(2, 0.14f);
     }
 
