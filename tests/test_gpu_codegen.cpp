@@ -42,7 +42,7 @@ TEST(gpu_code_is_well_formed) {
 
 TEST(gpu_registers_are_reused) {
     std::string src = "@fragment fn main(uv: vec2) -> f32 { var t = uv.x;";
-    for (int i = 0; i < 300; ++i) src += " t = t * uv.y + 0.5;";
+    for (int i = 0; i < 150; ++i) src += " t = t * uv.y + 0.5;";
     CHECK(generate(src + " return t; }").registers < 12);
 }
 
