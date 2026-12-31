@@ -6,6 +6,8 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace bwgf {
@@ -62,7 +64,7 @@ enum class BDBStreamMode : uint8_t {
 };
 
 struct BriansDBDMADescriptor {
-    uint64_t host_src_phys_addr{0};   // Pinned host / BriansOmnibus physical address
+    uint64_t host_src_phys_addr{0};   // Pinned host / BriansOmnibus physical address, 8-byte words
     uint64_t compressed_size_bytes{0};
     uint64_t uncompressed_size_bytes{0};
     uint32_t igdc_magic{0x31424442};  // "BDB1"
@@ -126,6 +128,7 @@ struct PipelineDesc {
     PixelFormat depth_format{PixelFormat::D32_FLOAT};
     bool enable_depth_test{true};
     std::string debug_name;
+    bool cull_backfaces{true};
 };
 
 class PipelineState {
@@ -169,6 +172,8 @@ struct EncodedCommand {
     uint32_t param2{0};
 };
 
+// Records commands for one queue type. Recording a command the queue cannot run, or
+// drawing outside a render pass, throws std::logic_error at the call that did it.
 class CommandList {
 public:
     explicit CommandList(QueueType queue_type);
@@ -207,8 +212,13 @@ public:
     const std::vector<BriansDBDMADescriptor>& recorded_dma_transfers() const noexcept { return dma_transfers_; }
 
 private:
+    void require_open(const char* what) const;
+    void require_queue(const char* what, bool allowed) const;
+
     QueueType queue_type_;
     bool closed_{false};
+    bool in_render_pass_{false};
+    bool has_pipeline_{false};
     std::vector<EncodedCommand> commands_;
     std::vector<ResourceBarrier> barriers_;
     std::vector<BriansDBDMADescriptor> dma_transfers_;
@@ -229,6 +239,16 @@ struct DeviceCapabilities {
 class IExecutionBackend {
 public:
     virtual ~IExecutionBackend() = default;
+
+    // Resource lifetime. Device reports every live resource, including those created
+    // before the backend was attached. Backends that manage resources themselves can
+    // ignore these.
+    virtual void on_create_buffer(ResourceHandle, const BufferDesc&) {}
+    virtual void on_create_texture(ResourceHandle, const TextureDesc&) {}
+    virtual void on_create_ddg_mesh(ResourceHandle, const DDGMeshDesc&) {}
+    virtual void on_create_pipeline(const PipelineState&) {}
+    virtual void on_destroy(ResourceHandle) {}
+
     virtual void submit(QueueType queue, std::span<const CommandList* const> lists, uint64_t fence_value) = 0;
     virtual void wait_idle() = 0;
 };
@@ -245,7 +265,9 @@ public:
     ResourceHandle create_buffer(const BufferDesc& desc);
     ResourceHandle create_texture(const TextureDesc& desc);
     ResourceHandle create_ddg_mesh(const DDGMeshDesc& desc);
+    // Validates the bytecode; throws std::invalid_argument if it is not well-formed BWGI.
     std::shared_ptr<PipelineState> create_pipeline(const PipelineDesc& desc);
+    // Throws std::invalid_argument for a handle that is not live.
     void destroy_resource(ResourceHandle handle);
 
     // Command Lists & Queue Submission
@@ -258,6 +280,8 @@ public:
 private:
     DeviceCapabilities caps_;
     std::shared_ptr<IExecutionBackend> backend_;
+    std::unordered_map<ResourceHandle, std::variant<BufferDesc, TextureDesc, DDGMeshDesc,
+                                                    std::shared_ptr<PipelineState>>> resources_;
     uint64_t next_handle_{1};
     uint64_t fence_counter_{0};
 };

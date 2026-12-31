@@ -1,0 +1,44 @@
+// A complete ray-tracing pipeline: primary rays, shadow rays and recursive reflections.
+
+fn sky(d: vec3) -> vec3 {
+    return mix(vec3(0.05, 0.07, 0.12), vec3(0.30, 0.42, 0.62), saturate(0.5 + 0.5 * d.y));
+}
+
+@raygen
+fn primary(scene: accel_struct, ray: ray_desc) -> vec4 {
+    var payload = ray_payload();
+    trace_ray(scene, ray, payload);
+    return payload.color;
+}
+
+@closesthit
+fn hit(p: ray_payload, v: ddg_vertex, ray: ray_desc, scene: accel_struct) -> ray_payload {
+    var out = p;
+    let n = select(v.normal, -v.normal, dot(v.normal, ray.direction) > 0.0);
+    let start = v.position + 0.002 * n;
+    let diffuse = max(dot(n, light_direction()), 0.0);
+    let albedo = bdb_decode_texel(v.tex_handle, v.uv).rgb;
+
+    // Bounding the depth here is what ends the recursion: past two bounces, use the sky.
+    var light = 1.0;
+    var mirrored = sky(reflect(ray.direction, n));
+    if p.depth < 2 {
+        var shadow = ray_payload();
+        trace_ray(scene, ray_desc(start, light_direction(), 0.001, 100.0), shadow);
+        light = select(1.0, 0.25, shadow.hit);
+
+        var bounce = ray_payload();
+        trace_ray(scene, ray_desc(start, reflect(ray.direction, n), 0.001, 100.0), bounce);
+        mirrored = bounce.color.rgb;
+    }
+    let fresnel = 0.06 + 0.60 * pow(1.0 - saturate(-dot(n, ray.direction)), 4.0);
+    out.color = vec4(mix(albedo * (0.12 + diffuse * light), mirrored, fresnel), 1.0);
+    return out;
+}
+
+@miss
+fn miss(p: ray_payload, ray: ray_desc) -> ray_payload {
+    var out = p;
+    out.color = vec4(sky(ray.direction), 1.0);
+    return out;
+}

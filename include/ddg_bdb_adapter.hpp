@@ -1,5 +1,6 @@
 #pragma once
 #include "bwgf_ddg_manifold.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -7,7 +8,7 @@
 
 namespace bwgf::bdb {
 
-// BriansDB (.bdb / BDB1) + IGDC Delta-Quantized DDG Manifold Container
+// BriansDB (.bdb / BDB1) DDG manifold container: delta-coded float32 positions, faces, edges
 constexpr uint32_t BDB_DDG_MAGIC = 0x31424442u; // "BDB1"
 constexpr uint16_t STREAM_TYPE_DDG_MANIFOLD = 0x0044;
 
@@ -22,9 +23,11 @@ struct BdbDdgHeader {
     float    bbox_max[3];
 };
 
+static_assert(sizeof(BdbDdgHeader) == 44, "BdbDdgHeader must match the 44-byte BDB1 layout");
+
 class DdgBriansDbAdapter {
 public:
-    // Serializes a DEC BwgfManifold into a BriansDB BDB1 container with modular delta encoding
+    // Serializes a DEC BwgfManifold into a BriansDB BDB1 container
     [[nodiscard]] static std::vector<uint8_t> pack_to_bdb(const BwgfManifold& m) {
         BdbDdgHeader hdr{};
         hdr.magic        = BDB_DDG_MAGIC;
@@ -56,19 +59,19 @@ public:
             blob.insert(blob.end(), p, p + sizeof(val));
         };
 
-        // Store delta-encoded vertex positions (IGDC Database/Spatial pre-transform style)
-        Vec3f prev{};
+        // Delta against what the reader will have reconstructed, so rounding never accumulates
+        Vec3f decoded{};
         for (const auto& v : m.vertices) {
-            Vec3f delta{v.x - prev.x, v.y - prev.y, v.z - prev.z};
+            Vec3f delta = v - decoded;
             append_pod(delta);
-            prev = v;
+            decoded = decoded + delta;
         }
         for (const auto& f : m.faces) append_pod(f);
         for (const auto& e : m.cotan_edges) append_pod(e);
         return blob;
     }
 
-    // Restores a DEC BwgfManifold losslessly from a BriansDB BDB1 container
+    // Restores a DEC BwgfManifold. Faces are exact; positions agree to float32 rounding.
     [[nodiscard]] static BwgfManifold unpack_from_bdb(const std::vector<uint8_t>& blob) {
         if (blob.size() < sizeof(BdbDdgHeader)) {
             throw std::runtime_error("Corrupt BDB1 DDG archive");
@@ -78,6 +81,10 @@ public:
         if (hdr.magic != BDB_DDG_MAGIC || hdr.stream_type != STREAM_TYPE_DDG_MANIFOLD) {
             throw std::runtime_error("Invalid BDB1 DDG magic or stream type");
         }
+
+        const uint64_t need = sizeof(BdbDdgHeader) +
+            (uint64_t{hdr.vertex_count} + hdr.face_count + hdr.edge_count) * 12;
+        if (blob.size() < need) throw std::runtime_error("Truncated BDB1 payload");
 
         size_t off = sizeof(BdbDdgHeader);
         auto read_pod = [&blob, &off](auto& out) {

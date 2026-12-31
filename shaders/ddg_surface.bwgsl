@@ -1,13 +1,20 @@
-struct RayPayload {
-    color: vec3;
-    curvature: f32;
-};
+// Shades a surface by its own discrete geometry. Convex and saddle regions read as
+// different brightness (Gaussian curvature K); creases and ridges pick up a rim tint
+// (mean curvature H). Works in draw_indexed, dispatch_rays and dispatch_ddg.
+
+// Maps any curvature to 0..1, with 0.5 for flat.
+fn tone(k: f32) -> f32 {
+    return 0.5 + 0.5 * k / (1.0 + abs(k));
+}
 
 @ddg_eval
 fn main(v: ddg_vertex, he: ddg_halfedge, bdb_mesh: u32) -> vec4 {
-    let patch: ddg_face = bdb_fetch_ddg_patch(bdb_mesh, v.patch_id);
     let H: vec3 = ddg_mean_curvature(v, he);
     let K: f32 = ddg_gaussian_curvature(v);
     let albedo: vec4 = bdb_decode_texel(v.tex_handle, v.uv);
-    return vec4(albedo.xyz * K + H, 1.0);
+
+    // The sign of H along the normal tells ridges (+) from valleys (-).
+    let ridge = tone(0.25 * dot(H, v.normal));
+    let base = albedo.rgb * (0.45 + 0.75 * tone(0.15 * K));
+    return vec4(base + vec3(0.30, 0.16, 0.05) * smoothstep(0.55, 0.85, ridge), 1.0);
 }

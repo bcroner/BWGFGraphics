@@ -9,20 +9,40 @@ on:
 jobs:
   build-and-test:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest ]
+        include:
+          - { os: ubuntu-latest, sanitize: "OFF" }
+          - { os: ubuntu-latest, sanitize: "ON" }
+          - { os: macos-latest, sanitize: "OFF" }
     runs-on: ${{ matrix.os }}
+    name: ${{ matrix.os }}${{ matrix.sanitize == 'ON' && ' (sanitizers)' || '' }}
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure CMake
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBWGF_SANITIZE=${{ matrix.sanitize }}
 
       - name: Build
-        run: cmake --build build -j
+        run: cmake --build build -j 4
 
-      - name: Run Shader Compiler & 3D Reference Demo
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Install and use from another project
+        if: matrix.sanitize == 'OFF'
         run: |
-          ./build/bwgslc shaders/ddg_surface.bwgsl build/ddg_surface.bwgir
-          ./build/bwgf_demo
+          cmake --install build --prefix "$PWD/build/prefix"
+          mkdir -p build/consumer
+          cat > build/consumer/CMakeLists.txt <<'CMAKE'
+          cmake_minimum_required(VERSION 3.20)
+          project(consumer LANGUAGES CXX)
+          find_package(BWGFGraphics 0.6 REQUIRED)
+          add_executable(consumer consumer.cpp)
+          target_link_libraries(consumer PRIVATE BWGF::core)
+          CMAKE
+          printf '#include <bwgf/bwgf.hpp>\nint main() { return bwgf::Device().completed_fence() == 0 ? 0 : 1; }\n' > build/consumer/consumer.cpp
+          cmake -S build/consumer -B build/consumer/build -DCMAKE_PREFIX_PATH="$PWD/build/prefix"
+          cmake --build build/consumer/build
+          ./build/consumer/build/consumer

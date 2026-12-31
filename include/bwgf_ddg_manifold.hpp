@@ -1,8 +1,11 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace bwgf {
@@ -58,6 +61,7 @@ struct BwgfManifold {
         };
 
         for (const auto& f : m.faces) {
+            if (f[0] >= nv || f[1] >= nv || f[2] >= nv) throw std::invalid_argument("Face index is past the last vertex");
             Vec3f p0 = m.vertices[f[0]];
             Vec3f p1 = m.vertices[f[1]];
             Vec3f p2 = m.vertices[f[2]];
@@ -74,14 +78,18 @@ struct BwgfManifold {
         }
 
         m.cotan_edges.reserve(edge_weights.size());
-        std::vector<Vec3f> laplacian_x(nv, Vec3f{});
         for (const auto& [k, w] : edge_weights) {
-            uint32_t u = static_cast<uint32_t>(k >> 32);
-            uint32_t v = static_cast<uint32_t>(k & 0xFFFFFFFFu);
-            m.cotan_edges.push_back({u, v, w});
-            Vec3f diff = m.vertices[v] - m.vertices[u];
-            laplacian_x[u] = laplacian_x[u] + (diff * w);
-            laplacian_x[v] = laplacian_x[v] - (diff * w);
+            m.cotan_edges.push_back({static_cast<uint32_t>(k >> 32), static_cast<uint32_t>(k & 0xFFFFFFFFu), w});
+        }
+        // Hash order differs between standard libraries; sorting makes files and results reproducible.
+        std::sort(m.cotan_edges.begin(), m.cotan_edges.end(), [](const auto& a, const auto& b) {
+            return a.v0 != b.v0 ? a.v0 < b.v0 : a.v1 < b.v1;
+        });
+        std::vector<Vec3f> laplacian_x(nv, Vec3f{});
+        for (const auto& e : m.cotan_edges) {
+            Vec3f diff = m.vertices[e.v1] - m.vertices[e.v0];
+            laplacian_x[e.v0] = laplacian_x[e.v0] + (diff * e.weight);
+            laplacian_x[e.v1] = laplacian_x[e.v1] - (diff * e.weight);
         }
 
         for (size_t i = 0; i < nv; ++i) {

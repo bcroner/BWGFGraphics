@@ -1,0 +1,8 @@
+// Compute example: writes one vec4 per invocation to the buffer at slot 0.
+// Push constant 0 is the row length in elements.
+
+@compute(8, 8, 1)
+fn fill(x: u32, y: u32) {
+    let width = push_u32(0);
+    buffer_store(0, y * width + x, vec4(f32(x), f32(y), f32((x ^ y) & 1), 1.0));
+}

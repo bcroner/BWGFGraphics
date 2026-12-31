@@ -1,0 +1,29 @@
+// A complete graphics pipeline: vertex transform, varyings, and per-pixel lighting.
+
+struct Varyings {
+    clip: vec4;       // the first field of a vertex output is its clip-space position
+    world: vec3;
+    normal: vec3;
+    uv: vec2;
+};
+
+@vertex
+fn transform(v: ddg_vertex) -> Varyings {
+    return Varyings(view_projection() * vec4(v.position, 1.0), v.position, v.normal, v.uv);
+}
+
+@fragment
+fn shade(in: Varyings) -> vec4 {
+    let n = normalize(in.normal);
+    let l = light_direction();
+    let view = normalize(camera_position() - in.world);
+    let h = normalize(l + view);
+
+    let albedo = bdb_decode_texel(0, in.uv).rgb;
+    let diffuse = max(dot(n, l), 0.0);
+    var specular = 0.0;
+    if diffuse > 0.0 {
+        specular = 0.5 * pow(max(dot(n, h), 0.0), 48.0);
+    }
+    return vec4(albedo * (0.12 + diffuse) + specular, 1.0);
+}

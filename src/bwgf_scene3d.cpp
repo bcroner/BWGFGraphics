@@ -1,43 +1,104 @@
 #include "bwgf/bwgf_scene3d.hpp"
 #include <algorithm>
+#include <bit>
+#include <cctype>
+#include <charconv>
 #include <cmath>
+#include <cstring>
+#include <fstream>
+#include <limits>
 #include <numbers>
+#include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 
 namespace bwgf::scene {
 
+namespace {
+
+constexpr float kPi = std::numbers::pi_v<float>;
+
+struct CameraBasis {
+    Vec3 forward, right, up;
+};
+
+CameraBasis camera_basis(const Camera& cam) noexcept {
+    CameraBasis b;
+    b.forward = normalize(cam.target - cam.position);
+    Vec3 side = cross(b.forward, cam.up);
+    if (length(side) < 1e-6f) { // looking straight along the up vector
+        side = cross(b.forward, std::abs(b.forward.x) < 0.9f ? Vec3{1.0f, 0.0f, 0.0f} : Vec3{0.0f, 0.0f, 1.0f});
+    }
+    b.right = normalize(side);
+    b.up = cross(b.right, b.forward);
+    return b;
+}
+
+float half_height(const Camera& cam) noexcept { return std::tan(cam.fov_y_deg * kPi / 360.0f); }
+
+struct PositionKey {
+    uint32_t x, y, z;
+    bool operator==(const PositionKey&) const = default;
+};
+struct PositionHash {
+    size_t operator()(const PositionKey& k) const noexcept {
+        uint64_t h = k.x * 0x9E3779B97F4A7C15ull;
+        h = (h ^ (h >> 32) ^ k.y) * 0xBF58476D1CE4E5B9ull;
+        h = (h ^ (h >> 32) ^ k.z) * 0x94D049BB133111EBull;
+        return static_cast<size_t>(h ^ (h >> 31));
+    }
+};
+PositionKey position_key(const Vec3& p) noexcept {
+    auto bits = [](float f) { return std::bit_cast<uint32_t>(f == 0.0f ? 0.0f : f); }; // -0 equals +0
+    return {bits(p.x), bits(p.y), bits(p.z)};
+}
+
+float cotangent(const Vec3& a, const Vec3& b) noexcept {
+    const float s = length(cross(a, b));
+    return s > 0.0f ? dot(a, b) / s : 0.0f;
+}
+
+} // namespace
+
 Camera::Ray Camera::generate_ray(float u, float v, float aspect) const noexcept {
-    Vec3 forward = normalize(target - position);
-    Vec3 right = normalize(cross(forward, up));
-    Vec3 cam_up = cross(right, forward);
+    const CameraBasis b = camera_basis(*this);
+    const float half_h = half_height(*this);
+    const float x = (2.0f * u - 1.0f) * half_h * aspect;
+    const float y = (1.0f - 2.0f * v) * half_h;
+    return {position, normalize(b.forward + b.right * x + b.up * y)};
+}
 
-    float half_h = std::tan((fov_y_deg * std::numbers::pi_v<float> / 180.0f) * 0.5f);
-    float half_w = half_h * aspect;
+Mat4 Camera::view_projection(float aspect) const noexcept {
+    const CameraBasis b = camera_basis(*this);
+    const float half_h = half_height(*this);
+    const float sx = 1.0f / (half_h * aspect);
+    const float sy = 1.0f / half_h;
+    const float sz = far_plane / (far_plane - near_plane);
 
-    float ndc_x = (2.0f * u - 1.0f) * half_w;
-    float ndc_y = (1.0f - 2.0f * v) * half_h;
-
-    Vec3 dir = normalize(forward + right * ndc_x + cam_up * ndc_y);
-    return {position, dir};
+    // Each row dots a world position with a scaled camera axis.
+    const Vec3 rows[4] = {b.right * sx, b.up * sy, b.forward * sz, b.forward};
+    Mat4 out;
+    for (int r = 0; r < 4; ++r) {
+        out.m[0][r] = rows[r].x;
+        out.m[1][r] = rows[r].y;
+        out.m[2][r] = rows[r].z;
+        out.m[3][r] = -dot(rows[r], position);
+    }
+    out.m[3][2] -= sz * near_plane;
+    return out;
 }
 
 bool Camera::project_to_screen(const Vec3& world_pos, uint32_t width, uint32_t height,
                                float& out_x, float& out_y, float& out_depth) const noexcept {
-    Vec3 forward = normalize(target - position);
-    Vec3 right = normalize(cross(forward, up));
-    Vec3 cam_up = cross(right, forward);
-
-    Vec3 rel = world_pos - position;
-    float z = dot(rel, forward);
+    const CameraBasis b = camera_basis(*this);
+    const Vec3 rel = world_pos - position;
+    const float z = dot(rel, b.forward);
     if (z <= near_plane || z >= far_plane) return false;
 
-    float aspect = static_cast<float>(width) / static_cast<float>(height);
-    float half_h = std::tan((fov_y_deg * std::numbers::pi_v<float> / 180.0f) * 0.5f);
-    float half_w = half_h * aspect;
-
-    float ndc_x = dot(rel, right) / (z * half_w);
-    float ndc_y = dot(rel, cam_up) / (z * half_h);
-
+    const float aspect = static_cast<float>(width) / static_cast<float>(height);
+    const float half_h = half_height(*this);
+    const float ndc_x = dot(rel, b.right) / (z * half_h * aspect);
+    const float ndc_y = dot(rel, b.up) / (z * half_h);
     out_x = (ndc_x * 0.5f + 0.5f) * static_cast<float>(width);
     out_y = (0.5f - ndc_y * 0.5f) * static_cast<float>(height);
     out_depth = z;
@@ -47,89 +108,143 @@ bool Camera::project_to_screen(const Vec3& world_pos, uint32_t width, uint32_t h
 void HalfEdgeMesh::build_from_triangles(std::span<const Vec3> positions,
                                         std::span<const Vec2> uvs,
                                         std::span<const uint32_t> tri_indices) {
-    vertices.resize(positions.size());
+    if (tri_indices.size() % 3 != 0) throw std::invalid_argument("Triangle index count is not a multiple of three");
+    if (positions.size() >= UINT32_MAX || tri_indices.size() >= UINT32_MAX) throw std::invalid_argument("Mesh is too large");
+    for (uint32_t i : tri_indices) {
+        if (i >= positions.size()) throw std::invalid_argument("Triangle index is past the last vertex");
+    }
+
+    vertices.assign(positions.size(), {});
     for (size_t i = 0; i < positions.size(); ++i) {
         vertices[i].position = positions[i];
         vertices[i].uv = (i < uvs.size()) ? uvs[i] : Vec2{0.0f, 0.0f};
-        vertices[i].normal = {0.0f, 0.0f, 0.0f};
-        vertices[i].mean_curvature_normal = {0.0f, 0.0f, 0.0f};
-        vertices[i].gaussian_curvature = 2.0f * std::numbers::pi_v<float>;
+    }
+    indices.assign(tri_indices.begin(), tri_indices.end());
+    halfedges.assign(indices.size(), {});
+    vertex_halfedge.assign(vertices.size(), UINT32_MAX);
+
+    // Vertices split along a texture seam are still one point of the surface.
+    std::vector<uint32_t> point(vertices.size());
+    {
+        std::unordered_map<PositionKey, uint32_t, PositionHash> first;
+        first.reserve(vertices.size());
+        for (uint32_t i = 0; i < vertices.size(); ++i) {
+            point[i] = first.try_emplace(position_key(vertices[i].position), i).first->second;
+        }
     }
 
-    indices.assign(tri_indices.begin(), tri_indices.end());
-    uint32_t face_count = static_cast<uint32_t>(indices.size() / 3);
-    halfedges.resize(face_count * 3);
-
-    std::unordered_map<uint64_t, uint32_t> edge_map;
-    edge_map.reserve(halfedges.size());
-
-    auto edge_key = [](uint32_t a, uint32_t b) -> uint64_t {
-        return (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
+    struct PointData {
+        double nx{0}, ny{0}, nz{0};
+        double hx{0}, hy{0}, hz{0};
+        double angle{0}, area{0};
+        bool boundary{false};
     };
+    std::vector<PointData> data(vertices.size());
 
+    // Directed edges. More than one half-edge on a directed edge means the mesh is
+    // non-manifold there, and those half-edges get no twin.
+    struct EdgeSlot {
+        uint32_t halfedge;
+        uint32_t uses;
+    };
+    std::unordered_map<uint64_t, EdgeSlot> edges;
+    edges.reserve(halfedges.size());
+    auto edge_key = [](uint32_t a, uint32_t b) { return (static_cast<uint64_t>(a) << 32) | b; };
+
+    const uint32_t face_count = static_cast<uint32_t>(indices.size() / 3);
     for (uint32_t f = 0; f < face_count; ++f) {
-        uint32_t i0 = indices[f * 3 + 0];
-        uint32_t i1 = indices[f * 3 + 1];
-        uint32_t i2 = indices[f * 3 + 2];
-
-        uint32_t v_idx[3] = {i0, i1, i2};
+        const uint32_t* tri = &indices[f * 3];
         for (uint32_t k = 0; k < 3; ++k) {
-            uint32_t he_idx = f * 3 + k;
-            uint32_t from = v_idx[k];
-            uint32_t to = v_idx[(k + 1) % 3];
-            halfedges[he_idx] = {to, f * 3 + ((k + 1) % 3), UINT32_MAX, f};
-            edge_map[edge_key(from, to)] = he_idx;
+            const uint32_t he = f * 3 + k;
+            const uint32_t to = tri[(k + 1) % 3];
+            halfedges[he] = {to, f * 3 + (k + 1) % 3, UINT32_MAX, f};
+            if (vertex_halfedge[tri[k]] == UINT32_MAX) vertex_halfedge[tri[k]] = he;
+            const auto [it, fresh] = edges.try_emplace(edge_key(point[tri[k]], point[to]), EdgeSlot{he, 0});
+            it->second.uses++;
         }
 
-        // Accumulate area-weighted normals, angle defects (K), and cotangent Laplacian (H*n)
-        const Vec3& p0 = vertices[i0].position;
-        const Vec3& p1 = vertices[i1].position;
-        const Vec3& p2 = vertices[i2].position;
+        const Vec3 p[3] = {vertices[tri[0]].position, vertices[tri[1]].position, vertices[tri[2]].position};
+        const Vec3 fn = cross(p[1] - p[0], p[2] - p[0]);
+        const float area = 0.5f * length(fn);
+        if (!(area > 0.0f)) continue; // degenerate: no normal, no angles worth summing
 
-        Vec3 e01 = p1 - p0;
-        Vec3 e12 = p2 - p1;
-        Vec3 e20 = p0 - p2;
+        float cot[3];
+        int obtuse = -1;
+        for (int k = 0; k < 3; ++k) {
+            cot[k] = cotangent(p[(k + 1) % 3] - p[k], p[(k + 2) % 3] - p[k]);
+            if (cot[k] < 0.0f) obtuse = k;
+        }
 
-        Vec3 fn = cross(e01, p2 - p0);
-        float dbl_area = std::max(length(fn), 1e-6f);
+        for (int k = 0; k < 3; ++k) {
+            const Vec3 a = p[(k + 1) % 3] - p[k];
+            const Vec3 b = p[(k + 2) % 3] - p[k];
+            PointData& d = data[point[tri[k]]];
+            d.nx += fn.x;
+            d.ny += fn.y;
+            d.nz += fn.z;
+            // Mixed Voronoi area (Meyer et al. 2003). An equal three-way split would be simpler,
+            // but skews pointwise curvature by 15% at vertices without six neighbors.
+            d.area += obtuse < 0 ? (dot(a, a) * cot[(k + 2) % 3] + dot(b, b) * cot[(k + 1) % 3]) / 8.0
+                                 : area / (obtuse == k ? 2.0 : 4.0);
+            d.angle += std::atan2(length(cross(a, b)), dot(a, b));
 
-        vertices[i0].normal = vertices[i0].normal + fn;
-        vertices[i1].normal = vertices[i1].normal + fn;
-        vertices[i2].normal = vertices[i2].normal + fn;
-
-        auto interior_angle = [](const Vec3& a, const Vec3& b) -> float {
-            float cos_t = std::clamp(dot(normalize(a), normalize(b)), -1.0f, 1.0f);
-            return std::acos(cos_t);
-        };
-
-        vertices[i0].gaussian_curvature -= interior_angle(p1 - p0, p2 - p0);
-        vertices[i1].gaussian_curvature -= interior_angle(p2 - p1, p0 - p1);
-        vertices[i2].gaussian_curvature -= interior_angle(p0 - p2, p1 - p2);
-
-        float cot0 = dot(p1 - p0, p2 - p0) / dbl_area;
-        float cot1 = dot(p2 - p1, p0 - p1) / dbl_area;
-        float cot2 = dot(p0 - p2, p1 - p2) / dbl_area;
-
-        vertices[i0].mean_curvature_normal = vertices[i0].mean_curvature_normal + (p0 - p1) * cot2 + (p0 - p2) * cot1;
-        vertices[i1].mean_curvature_normal = vertices[i1].mean_curvature_normal + (p1 - p2) * cot0 + (p1 - p0) * cot2;
-        vertices[i2].mean_curvature_normal = vertices[i2].mean_curvature_normal + (p2 - p0) * cot1 + (p2 - p1) * cot0;
+            // The angle at corner k weighs the opposite edge. Each half of the integrated
+            // mean curvature normal is cot * (p_i - p_j) / 4.
+            const Vec3 edge = (p[(k + 1) % 3] - p[(k + 2) % 3]) * (0.25f * cot[k]);
+            PointData& d1 = data[point[tri[(k + 1) % 3]]];
+            PointData& d2 = data[point[tri[(k + 2) % 3]]];
+            d1.hx += edge.x;
+            d1.hy += edge.y;
+            d1.hz += edge.z;
+            d2.hx -= edge.x;
+            d2.hy -= edge.y;
+            d2.hz -= edge.z;
+        }
     }
 
-    for (uint32_t f = 0; f < face_count; ++f) {
-        uint32_t v_idx[3] = {indices[f * 3 + 0], indices[f * 3 + 1], indices[f * 3 + 2]};
-        for (uint32_t k = 0; k < 3; ++k) {
-            uint32_t he_idx = f * 3 + k;
-            auto it = edge_map.find(edge_key(v_idx[(k + 1) % 3], v_idx[k]));
-            if (it != edge_map.end()) {
-                halfedges[he_idx].twin = it->second;
+    for (uint32_t he = 0; he < halfedges.size(); ++he) {
+        const uint32_t from = point[indices[he]];
+        const uint32_t to = point[halfedges[he].vertex];
+        const auto forward = edges.find(edge_key(from, to));
+        const auto back = edges.find(edge_key(to, from));
+        if (back != edges.end() && back->second.uses == 1 && forward->second.uses == 1) {
+            halfedges[he].twin = back->second.halfedge;
+        } else {
+            data[from].boundary = data[to].boundary = true;
+        }
+    }
+
+    for (uint32_t i = 0; i < vertices.size(); ++i) {
+        const PointData& d = data[point[i]];
+        VertexDDG& v = vertices[i];
+        v.normal = {0.0f, 1.0f, 0.0f};
+        const double len = std::sqrt(d.nx * d.nx + d.ny * d.ny + d.nz * d.nz);
+        if (len > 0.0) {
+            v.normal = {static_cast<float>(d.nx / len), static_cast<float>(d.ny / len), static_cast<float>(d.nz / len)};
+        }
+        v.boundary = d.boundary;
+        v.dual_area = static_cast<float>(d.area);
+        // The Laplacian of a boundary point also carries the pull of the open edge, which is
+        // not surface curvature, so report none there.
+        if (d.area > 0.0) {
+            const double full = d.boundary ? std::numbers::pi : 2.0 * std::numbers::pi;
+            v.gaussian_curvature = static_cast<float>(full - d.angle);
+            if (!d.boundary) {
+                v.mean_curvature_normal = {static_cast<float>(d.hx), static_cast<float>(d.hy), static_cast<float>(d.hz)};
             }
         }
     }
+}
 
-    for (auto& v : vertices) {
-        v.normal = normalize(v.normal);
-        v.mean_curvature_normal = v.mean_curvature_normal * 0.25f;
-    }
+float HalfEdgeMesh::cotan_weight(uint32_t halfedge) const noexcept {
+    auto opposite = [this](uint32_t he) {
+        const uint32_t base = he - he % 3;
+        const Vec3& apex = vertices[indices[base + (he + 2) % 3]].position;
+        return cotangent(vertices[indices[he]].position - apex, vertices[halfedges[he].vertex].position - apex);
+    };
+    if (halfedge >= halfedges.size()) return 0.0f;
+    const uint32_t twin = halfedges[halfedge].twin;
+    return 0.5f * (opposite(halfedge) + (twin == UINT32_MAX ? 0.0f : opposite(twin)));
 }
 
 HalfEdgeMesh HalfEdgeMesh::create_displaced_icosphere(uint32_t subdivisions, float ripple) {
@@ -174,8 +289,8 @@ HalfEdgeMesh HalfEdgeMesh::create_displaced_icosphere(uint32_t subdivisions, flo
     std::vector<Vec2> uvs(pos.size());
     for (size_t i = 0; i < pos.size(); ++i) {
         Vec3 n = pos[i];
-        float u = 0.5f + std::atan2(n.z, n.x) / (2.0f * std::numbers::pi_v<float>);
-        float v = 0.5f - std::asin(std::clamp(n.y, -1.0f, 1.0f)) / std::numbers::pi_v<float>;
+        float u = 0.5f + std::atan2(n.z, n.x) / (2.0f * kPi);
+        float v = 0.5f - std::asin(std::clamp(n.y, -1.0f, 1.0f)) / kPi;
         uvs[i] = {u, v};
 
         float disp = 0.85f + ripple * std::sin(n.x * 5.0f) * std::cos(n.y * 5.0f) * std::sin(n.z * 5.0f);
@@ -220,6 +335,11 @@ bool BVH::AABB::intersect(const Vec3& orig, const Vec3& inv_dir, float t_min, fl
     return t_max >= t_min;
 }
 
+namespace {
+constexpr uint32_t kMaxSpatialDepth = 48;
+constexpr uint32_t kStackSize = kMaxSpatialDepth + 32 + 2;
+} // namespace
+
 void BVH::build(const HalfEdgeMesh& mesh) {
     mesh_ = &mesh;
     uint32_t tri_count = static_cast<uint32_t>(mesh.indices.size() / 3);
@@ -229,11 +349,11 @@ void BVH::build(const HalfEdgeMesh& mesh) {
     nodes_.clear();
     nodes_.reserve(tri_count * 2);
     if (tri_count > 0) {
-        build_recursive(0, tri_count);
+        build_recursive(0, tri_count, 0);
     }
 }
 
-uint32_t BVH::build_recursive(uint32_t start, uint32_t end) {
+uint32_t BVH::build_recursive(uint32_t start, uint32_t end, uint32_t depth) {
     uint32_t node_idx = static_cast<uint32_t>(nodes_.size());
     nodes_.push_back({});
 
@@ -278,10 +398,12 @@ uint32_t BVH::build_recursive(uint32_t start, uint32_t end) {
         });
 
     uint32_t mid = static_cast<uint32_t>(mid_it - tri_indices_.begin());
-    if (mid == start || mid == end) mid = start + count / 2;
+    // Past this depth halve the range instead, which bounds the tree (and the traversal
+    // stack) at kMaxSpatialDepth + 32 levels.
+    if (mid == start || mid == end || depth >= kMaxSpatialDepth) mid = start + count / 2;
 
-    uint32_t left = build_recursive(start, mid);
-    uint32_t right = build_recursive(mid, end);
+    uint32_t left = build_recursive(start, mid, depth + 1);
+    uint32_t right = build_recursive(mid, end, depth + 1);
     nodes_[node_idx].left_first = left;
     nodes_[node_idx].right_child = right;
     nodes_[node_idx].count = 0;
@@ -299,7 +421,7 @@ RayHit BVH::trace(const Vec3& origin, const Vec3& dir, float t_min, float t_max)
         std::abs(dir.z) > 1e-8f ? 1.0f / dir.z : 1e8f
     };
 
-    uint32_t stack[64];
+    uint32_t stack[kStackSize];
     int stack_ptr = 0;
     stack[stack_ptr++] = 0;
 
@@ -319,7 +441,7 @@ RayHit BVH::trace(const Vec3& origin, const Vec3& dir, float t_min, float t_max)
                 Vec3 e2 = v2.position - v0.position;
                 Vec3 h = cross(dir, e2);
                 float a = dot(e1, h);
-                if (std::abs(a) < 1e-7f) continue;
+                if (std::abs(a) < 1e-14f) continue; // scales with triangle area, so keep it tiny
 
                 float f = 1.0f / a;
                 Vec3 s = origin - v0.position;
@@ -332,192 +454,352 @@ RayHit BVH::trace(const Vec3& origin, const Vec3& dir, float t_min, float t_max)
 
                 float t = f * dot(e2, q);
                 if (t > t_min && t < best.t) {
-                    float w = 1.0f - u - v;
                     best.hit = true;
                     best.t = t;
                     best.prim_id = t_idx;
                     best.u = u;
                     best.v = v;
-                    best.position = origin + dir * t;
-                    best.normal = normalize(v0.normal * w + v1.normal * u + v2.normal * v);
-                    best.mean_curvature = v0.mean_curvature_normal * w +
-                                          v1.mean_curvature_normal * u +
-                                          v2.mean_curvature_normal * v;
-                    best.gaussian_curvature = v0.gaussian_curvature * w +
-                                              v1.gaussian_curvature * u +
-                                              v2.gaussian_curvature * v;
                 }
             }
         } else {
-            uint32_t left = node.left_first;
-            uint32_t right = node.right_child;
-            if (stack_ptr < 62) {
-                stack[stack_ptr++] = right;
-                stack[stack_ptr++] = left;
-            }
+            stack[stack_ptr++] = node.right_child;
+            stack[stack_ptr++] = node.left_first;
         }
     }
 
+    if (best.hit) {
+        const auto& v0 = mesh_->vertices[mesh_->indices[best.prim_id * 3 + 0]];
+        const auto& v1 = mesh_->vertices[mesh_->indices[best.prim_id * 3 + 1]];
+        const auto& v2 = mesh_->vertices[mesh_->indices[best.prim_id * 3 + 2]];
+        const float w = 1.0f - best.u - best.v;
+        best.position = v0.position * w + v1.position * best.u + v2.position * best.v;
+        best.normal = normalize(v0.normal * w + v1.normal * best.u + v2.normal * best.v);
+        best.face_normal = normalize(cross(v1.position - v0.position, v2.position - v0.position));
+        best.uv = {v0.uv.x * w + v1.uv.x * best.u + v2.uv.x * best.v,
+                   v0.uv.y * w + v1.uv.y * best.u + v2.uv.y * best.v};
+        best.mean_curvature = v0.mean_curvature_vector() * w + v1.mean_curvature_vector() * best.u +
+                              v2.mean_curvature_vector() * best.v;
+        best.gaussian_curvature = v0.gaussian_curvature_density() * w + v1.gaussian_curvature_density() * best.u +
+                                  v2.gaussian_curvature_density() * best.v;
+    }
     return best;
 }
 
-} // namespace bwgf::scene
+// -----------------------------------------------------------------------------
+// Mesh files
+// -----------------------------------------------------------------------------
+namespace {
 
-#include <cstring>
-#include <fstream>
-#include <sstream>
-#include <stdexcept>
-
-namespace bwgf::scene {
-
-HalfEdgeMesh HalfEdgeMesh::load_obj(const std::string& filepath) {
-    std::ifstream in(filepath);
-    if (!in) {
-        throw std::runtime_error("Failed to open OBJ file: " + filepath);
+std::vector<uint8_t> read_file(const std::string& filepath, const char* kind) {
+    std::ifstream in(filepath, std::ios::binary | std::ios::ate);
+    if (!in) throw std::runtime_error(std::string("Failed to open ") + kind + " file: " + filepath);
+    const std::streamoff size = in.tellg();
+    if (size < 0) throw std::runtime_error(std::string("Failed to read ") + kind + " file: " + filepath);
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    in.seekg(0);
+    if (size > 0 && !in.read(reinterpret_cast<char*>(bytes.data()), size)) {
+        throw std::runtime_error(std::string("Failed to read ") + kind + " file: " + filepath);
     }
+    return bytes;
+}
 
-    std::vector<Vec3> positions;
-    std::vector<Vec2> texcoords;
-    std::vector<Vec3> out_pos;
-    std::vector<Vec2> out_uv;
-    std::vector<uint32_t> out_idx;
+// Resolves a 1-based or negative OBJ index.
+uint32_t obj_index(std::string_view text, size_t count, size_t line) {
+    auto fail = [&](const char* why) {
+        throw std::runtime_error("OBJ line " + std::to_string(line) + ": " + why + " '" + std::string(text) + "'");
+    };
+    int64_t v = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
+    if (ec != std::errc{} || end != text.data() + text.size()) fail("bad index");
+    const int64_t i = v > 0 ? v - 1 : static_cast<int64_t>(count) + v;
+    if (v == 0 || i < 0 || i >= static_cast<int64_t>(count)) fail("index out of range");
+    return static_cast<uint32_t>(i);
+}
 
-    std::string line;
-    while (std::getline(in, line)) {
-        if (line.empty() || line[0] == '#') continue;
-        std::istringstream iss(line);
-        std::string tag;
-        iss >> tag;
+Vec2 spherical_uv(const Vec3& p) noexcept {
+    const Vec3 n = normalize(p);
+    return {0.5f + std::atan2(n.z, n.x) / (2.0f * kPi), 0.5f - std::asin(std::clamp(n.y, -1.0f, 1.0f)) / kPi};
+}
 
-        if (tag == "v") {
-            Vec3 p{};
-            iss >> p.x >> p.y >> p.z;
-            positions.push_back(p);
-        } else if (tag == "vt") {
-            Vec2 uv{};
-            iss >> uv.x >> uv.y;
-            texcoords.push_back(uv);
-        } else if (tag == "f") {
-            std::vector<uint32_t> face_verts;
-            std::string tok;
-            while (iss >> tok) {
-                int v_idx = 0, vt_idx = 0;
-                size_t s1 = tok.find('/');
-                v_idx = std::stoi(tok.substr(0, s1));
-                if (s1 != std::string::npos && s1 + 1 < tok.size() && tok[s1 + 1] != '/') {
-                    size_t s2 = tok.find('/', s1 + 1);
-                    vt_idx = std::stoi(tok.substr(s1 + 1, s2 == std::string::npos ? std::string::npos : s2 - s1 - 1));
-                }
+template <typename T>
+T load_pod(std::span<const uint8_t> bytes, size_t offset) noexcept {
+    T v{};
+    std::memcpy(&v, bytes.data() + offset, sizeof(T));
+    return v;
+}
 
-                uint32_t pi = (v_idx > 0) ? static_cast<uint32_t>(v_idx - 1)
-                                          : static_cast<uint32_t>(static_cast<int>(positions.size()) + v_idx);
-                Vec2 uv{0.0f, 0.0f};
-                if (vt_idx != 0 && !texcoords.empty()) {
-                    uint32_t ti = (vt_idx > 0) ? static_cast<uint32_t>(vt_idx - 1)
-                                               : static_cast<uint32_t>(static_cast<int>(texcoords.size()) + vt_idx);
-                    if (ti < texcoords.size()) uv = texcoords[ti];
-                }
+constexpr uint16_t kStreamDdgManifold = 0x0044;
+constexpr uint16_t kFlagDeltaEncoded = 0x0001;
+constexpr uint16_t kFlagCotanWeights = 0x0002;
+constexpr uint16_t kFlagAtomicNumbers = 0x0004;
+constexpr size_t kDdgHeaderBytes = 44;
 
-                uint32_t new_v = static_cast<uint32_t>(out_pos.size());
-                out_pos.push_back(positions.at(pi));
-                out_uv.push_back(uv);
-                face_verts.push_back(new_v);
-            }
-            for (size_t i = 1; i + 1 < face_verts.size(); ++i) {
-                out_idx.push_back(face_verts[0]);
-                out_idx.push_back(face_verts[i]);
-                out_idx.push_back(face_verts[i + 1]);
-            }
+std::vector<uint32_t> load_indices(std::span<const uint8_t> bytes, size_t offset, uint32_t triangles) {
+    std::vector<uint32_t> idx(static_cast<size_t>(triangles) * 3);
+    if (!idx.empty()) std::memcpy(idx.data(), bytes.data() + offset, idx.size() * sizeof(uint32_t));
+    return idx;
+}
+
+HalfEdgeMesh finish_mesh(const std::vector<Vec3>& pos, std::vector<Vec2> uvs, const std::vector<uint32_t>& idx) {
+    for (const Vec3& p : pos) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            throw std::runtime_error("BDB1 mesh has a vertex position that is not a finite number");
         }
     }
-
+    if (uvs.empty()) {
+        uvs.reserve(pos.size());
+        for (const Vec3& p : pos) uvs.push_back(spherical_uv(p));
+    }
     HalfEdgeMesh mesh;
-    mesh.build_from_triangles(out_pos, out_uv, out_idx);
+    try {
+        mesh.build_from_triangles(pos, uvs, idx);
+    } catch (const std::invalid_argument& e) {
+        throw std::runtime_error(std::string("BDB1 mesh is corrupt: ") + e.what());
+    }
     return mesh;
 }
 
-HalfEdgeMesh HalfEdgeMesh::load_bdb(const std::string& filepath) {
-    std::ifstream in(filepath, std::ios::binary);
-    if (!in) {
-        throw std::runtime_error("Failed to open BriansDB (.bdb) file: " + filepath);
+// The 44-byte DDG manifold: delta positions, faces, cotangent edges, atomic numbers.
+HalfEdgeMesh parse_ddg_manifold(std::span<const uint8_t> b, bool fit_to_view) {
+    if (b.size() < kDdgHeaderBytes) throw std::runtime_error("BDB1 DDG manifold is shorter than its header");
+    const uint16_t flags = load_pod<uint16_t>(b, 6);
+    const uint32_t nv = load_pod<uint32_t>(b, 8), nf = load_pod<uint32_t>(b, 12), ne = load_pod<uint32_t>(b, 16);
+    const uint64_t faces_at = kDdgHeaderBytes + uint64_t{nv} * 12;
+    const uint64_t edges_at = faces_at + uint64_t{nf} * 12;
+    const uint64_t atoms_at = edges_at + uint64_t{ne} * 12;
+    if (nv == 0 || nf == 0) throw std::runtime_error("BDB1 DDG manifold is empty");
+    if (b.size() < atoms_at) throw std::runtime_error("BDB1 DDG manifold is truncated");
+
+    std::vector<Vec3> pos(nv);
+    Vec3 acc, lo{INFINITY, INFINITY, INFINITY}, hi{-INFINITY, -INFINITY, -INFINITY};
+    for (uint32_t i = 0; i < nv; ++i) {
+        const auto d = load_pod<std::array<float, 3>>(b, kDdgHeaderBytes + size_t{i} * 12);
+        acc = acc + Vec3{d[0], d[1], d[2]};
+        pos[i] = acc;
+        lo = {std::min(lo.x, acc.x), std::min(lo.y, acc.y), std::min(lo.z, acc.z)};
+        hi = {std::max(hi.x, acc.x), std::max(hi.y, acc.y), std::max(hi.z, acc.z)};
+    }
+    if (fit_to_view) {
+        const Vec3 center = (lo + hi) * 0.5f;
+        const float scale = 0.75f / std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z, 1e-4f});
+        for (Vec3& p : pos) p = (p - center) * scale;
     }
 
-    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (buf.size() < 16 || std::memcmp(buf.data(), "BDB1", 4) != 0) {
-        throw std::runtime_error("Invalid BDB1 header in: " + filepath);
+    HalfEdgeMesh mesh = finish_mesh(pos, {}, load_indices(b, static_cast<size_t>(faces_at), nf));
+    if ((flags & kFlagAtomicNumbers) != 0) {
+        if (b.size() < atoms_at + nv) throw std::runtime_error("BDB1 DDG manifold is truncated");
+        for (uint32_t i = 0; i < nv; ++i) mesh.vertices[i].atomic_number = b[static_cast<size_t>(atoms_at) + i];
     }
+    return mesh;
+}
 
-    uint16_t stream_type = 0;
-    uint32_t vert_count = 0, tri_count = 0;
-    std::memcpy(&stream_type, buf.data() + 4, sizeof(uint16_t));
-    std::memcpy(&vert_count, buf.data() + 8, sizeof(uint32_t));
-    std::memcpy(&tri_count, buf.data() + 12, sizeof(uint32_t));
-
-    // Support 44-byte BDB1 DDG (0x0044) delta-encoded float32 archives from BDECAD / BWGF3DModelingTool / BriansAssetGenerator
-    if (stream_type == 0x0044u && buf.size() >= 44) {
-        size_t expected_ddg = 44 + static_cast<size_t>(vert_count) * sizeof(float) * 3
-                                 + static_cast<size_t>(tri_count) * sizeof(uint32_t) * 3;
-        if (buf.size() >= expected_ddg && vert_count > 0 && tri_count > 0) {
-            std::vector<Vec3> pos(vert_count);
-            std::vector<Vec2> uvs(vert_count);
-            std::vector<uint32_t> idx(tri_count * 3);
-
-            const uint8_t* ptr = buf.data() + 44;
-            Vec3 acc{0.0f, 0.0f, 0.0f};
-            Vec3 min_b{1e18f, 1e18f, 1e18f}, max_b{-1e18f, -1e18f, -1e18f};
-            for (uint32_t i = 0; i < vert_count; ++i) {
-                float d[3];
-                std::memcpy(d, ptr, sizeof(d));
-                ptr += sizeof(d);
-                acc.x += d[0]; acc.y += d[1]; acc.z += d[2];
-                pos[i] = acc;
-                min_b.x = std::min(min_b.x, acc.x); min_b.y = std::min(min_b.y, acc.y); min_b.z = std::min(min_b.z, acc.z);
-                max_b.x = std::max(max_b.x, acc.x); max_b.y = std::max(max_b.y, acc.y); max_b.z = std::max(max_b.z, acc.z);
+// BWGF3DModelingTool's BriansDBBridge: version 1 with explicit half-edge records.
+HalfEdgeMesh parse_halfedge_dump(std::span<const uint8_t> b) {
+    const uint32_t nv = load_pod<uint32_t>(b, 8), nf = load_pod<uint32_t>(b, 12), nh = load_pod<uint32_t>(b, 16);
+    std::vector<Vec3> pos(nv);
+    std::vector<Vec2> uvs(nv);
+    for (uint32_t i = 0; i < nv; ++i) {
+        const auto r = load_pod<std::array<float, 8>>(b, 20 + size_t{i} * 36);
+        pos[i] = {r[0], r[1], r[2]};
+        uvs[i] = {r[6], r[7]};
+    }
+    const size_t faces_at = 20 + size_t{nv} * 36, he_at = faces_at + size_t{nf} * 16;
+    std::vector<uint32_t> idx;
+    std::vector<uint32_t> loop;
+    for (uint32_t f = 0; f < nf; ++f) {
+        const int32_t first = load_pod<int32_t>(b, faces_at + size_t{f} * 16);
+        int32_t he = first;
+        loop.clear();
+        do {
+            if (he < 0 || static_cast<uint32_t>(he) >= nh || loop.size() > nh) {
+                throw std::runtime_error("BDB1 half-edge mesh is corrupt: a face loop does not close");
             }
-            std::memcpy(idx.data(), ptr, tri_count * sizeof(uint32_t) * 3);
+            const size_t at = he_at + static_cast<size_t>(he) * 20;
+            loop.push_back(static_cast<uint32_t>(load_pod<int32_t>(b, at)));
+            he = load_pod<int32_t>(b, at + 8);
+        } while (he != first);
+        for (size_t i = 1; i + 1 < loop.size(); ++i) idx.insert(idx.end(), {loop[0], loop[i], loop[i + 1]});
+    }
+    return finish_mesh(pos, std::move(uvs), idx);
+}
 
-            // Auto-normalize large crystal lattices into unit viewing sphere for clean framing
-            Vec3 center{(min_b.x + max_b.x) * 0.5f, (min_b.y + max_b.y) * 0.5f, (min_b.z + max_b.z) * 0.5f};
-            float max_ext = std::max({max_b.x - min_b.x, max_b.y - min_b.y, max_b.z - min_b.z, 1e-4f});
-            float inv_scale = 0.75f / max_ext;
-            for (uint32_t i = 0; i < vert_count; ++i) {
-                pos[i] = {(pos[i].x - center.x) * inv_scale,
-                          (pos[i].y - center.y) * inv_scale,
-                          (pos[i].z - center.z) * inv_scale};
-                Vec3 n = normalize(pos[i]);
-                uvs[i] = {0.5f + std::atan2(n.z, n.x) / 6.283185f,
-                          0.5f - std::asin(std::clamp(n.y, -1.0f, 1.0f)) / 3.141592f};
+// BWGF3DModelingTool's ConformalUvAndBdbExporter: delta positions interleaved with texture coordinates.
+HalfEdgeMesh parse_sculpt_export(std::span<const uint8_t> b) {
+    const uint32_t nv = load_pod<uint32_t>(b, 4), nf = load_pod<uint32_t>(b, 8);
+    std::vector<Vec3> pos(nv);
+    std::vector<Vec2> uvs(nv);
+    Vec3 acc;
+    for (uint32_t i = 0; i < nv; ++i) {
+        const auto r = load_pod<std::array<float, 5>>(b, 12 + size_t{i} * 20);
+        acc = acc + Vec3{r[0], r[1], r[2]};
+        pos[i] = acc;
+        uvs[i] = {r[3], r[4]};
+    }
+    return finish_mesh(pos, std::move(uvs), load_indices(b, 12 + size_t{nv} * 20, nf));
+}
+
+// The plain layout of BWGFGraphics 0.5: a 16-byte header, absolute positions, indices.
+HalfEdgeMesh parse_plain(std::span<const uint8_t> b) {
+    const uint32_t nv = load_pod<uint32_t>(b, 8), nf = load_pod<uint32_t>(b, 12);
+    std::vector<Vec3> pos(nv);
+    std::memcpy(pos.data(), b.data() + 16, size_t{nv} * sizeof(Vec3));
+    return finish_mesh(pos, {}, load_indices(b, 16 + size_t{nv} * 12, nf));
+}
+
+} // namespace
+
+HalfEdgeMesh HalfEdgeMesh::load(const std::string& filepath) {
+    std::string ext = filepath.substr(std::min(filepath.size(), filepath.find_last_of('.')));
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext == ".obj") return load_obj(filepath);
+    if (ext == ".bdb") return load_bdb(filepath);
+    throw std::runtime_error("Unsupported mesh file (expected .obj or .bdb): " + filepath);
+}
+
+HalfEdgeMesh HalfEdgeMesh::load_obj(const std::string& filepath) {
+    std::ifstream in(filepath);
+    if (!in) throw std::runtime_error("Failed to open OBJ file: " + filepath);
+
+    std::vector<Vec3> positions, normals, out_pos, out_normal;
+    std::vector<Vec2> texcoords, out_uv;
+    std::vector<uint32_t> out_idx, face;
+    // (position, texture coordinate, normal) -> output vertex
+    std::unordered_map<PositionKey, uint32_t, PositionHash> corners;
+
+    std::string line, tag, token;
+    for (size_t line_no = 1; std::getline(in, line); ++line_no) {
+        std::istringstream iss(line);
+        if (!(iss >> tag) || tag[0] == '#') continue;
+        if (tag == "v") {
+            Vec3 p;
+            if (!(iss >> p.x >> p.y >> p.z)) throw std::runtime_error("OBJ line " + std::to_string(line_no) + ": bad vertex");
+            positions.push_back(p);
+        } else if (tag == "vt") {
+            Vec2 uv;
+            if (!(iss >> uv.x)) throw std::runtime_error("OBJ line " + std::to_string(line_no) + ": bad texture coordinate");
+            iss >> uv.y; // optional
+            texcoords.push_back(uv);
+        } else if (tag == "vn") {
+            Vec3 n;
+            if (!(iss >> n.x >> n.y >> n.z)) throw std::runtime_error("OBJ line " + std::to_string(line_no) + ": bad normal");
+            normals.push_back(n);
+        } else if (tag == "f") {
+            face.clear();
+            while (iss >> token) {
+                if (token[0] == '#') break;
+                const std::string_view t = token;
+                const size_t s1 = t.find('/');
+                const uint32_t pi = obj_index(t.substr(0, s1), positions.size(), line_no);
+                uint32_t ti = UINT32_MAX, ni = UINT32_MAX;
+                if (s1 != std::string_view::npos) {
+                    const size_t s2 = t.find('/', s1 + 1);
+                    const std::string_view vt = t.substr(s1 + 1, s2 == std::string_view::npos ? s2 : s2 - s1 - 1);
+                    if (!vt.empty()) ti = obj_index(vt, texcoords.size(), line_no);
+                    if (s2 != std::string_view::npos && s2 + 1 < t.size()) ni = obj_index(t.substr(s2 + 1), normals.size(), line_no);
+                }
+                const auto [it, fresh] = corners.try_emplace(PositionKey{pi, ti, ni}, static_cast<uint32_t>(out_pos.size()));
+                if (fresh) {
+                    out_pos.push_back(positions[pi]);
+                    out_uv.push_back(ti == UINT32_MAX ? Vec2{} : texcoords[ti]);
+                    out_normal.push_back(ni == UINT32_MAX ? Vec3{} : normals[ni]);
+                }
+                face.push_back(it->second);
             }
-
-            HalfEdgeMesh mesh;
-            mesh.build_from_triangles(pos, uvs, idx);
-            return mesh;
+            if (face.size() < 3) throw std::runtime_error("OBJ line " + std::to_string(line_no) + ": face has fewer than three corners");
+            for (size_t i = 1; i + 1 < face.size(); ++i) out_idx.insert(out_idx.end(), {face[0], face[i], face[i + 1]});
         }
     }
-
-    size_t expected = 16 + static_cast<size_t>(vert_count) * sizeof(float) * 3
-                         + static_cast<size_t>(tri_count) * sizeof(uint32_t) * 3;
-    if (buf.size() < expected || vert_count == 0 || tri_count == 0) {
-        return create_displaced_icosphere(2, 0.14f);
-    }
-
-    std::vector<Vec3> pos(vert_count);
-    std::vector<Vec2> uvs(vert_count);
-    std::vector<uint32_t> idx(tri_count * 3);
-
-    const uint8_t* ptr = buf.data() + 16;
-    std::memcpy(pos.data(), ptr, vert_count * sizeof(float) * 3);
-    ptr += vert_count * sizeof(float) * 3;
-    std::memcpy(idx.data(), ptr, tri_count * sizeof(uint32_t) * 3);
-
-    for (uint32_t i = 0; i < vert_count; ++i) {
-        Vec3 n = normalize(pos[i]);
-        uvs[i] = {0.5f + std::atan2(n.z, n.x) / 6.283185f, 0.5f - std::asin(std::clamp(n.y, -1.0f, 1.0f)) / 3.141592f};
-    }
+    if (out_idx.empty()) throw std::runtime_error("OBJ file has no faces: " + filepath);
 
     HalfEdgeMesh mesh;
-    mesh.build_from_triangles(pos, uvs, idx);
+    mesh.build_from_triangles(out_pos, out_uv, out_idx);
+    for (size_t i = 0; i < out_normal.size(); ++i) { // normals given in the file win over smooth ones
+        if (length(out_normal[i]) > 0.0f) mesh.vertices[i].normal = normalize(out_normal[i]);
+    }
     return mesh;
+}
+
+HalfEdgeMesh HalfEdgeMesh::load_bdb(const std::string& filepath, bool fit_to_view) {
+    const auto bytes = read_file(filepath, "BriansDB (.bdb)");
+    try {
+        return from_bdb_bytes(bytes, fit_to_view);
+    } catch (const std::runtime_error& e) {
+        throw std::runtime_error(std::string(e.what()) + " (" + filepath + ")");
+    }
+}
+
+HalfEdgeMesh HalfEdgeMesh::from_bdb_bytes(std::span<const uint8_t> b, bool fit_to_view) {
+    if (b.size() < 16 || std::memcmp(b.data(), "BDB1", 4) != 0) throw std::runtime_error("Not a BDB1 file");
+
+    // Four mesh layouts and the BriansDB media database share the BDB1 magic. The manifold
+    // names itself; the rest are recognised by a size only that layout can have.
+    if (load_pod<uint16_t>(b, 4) == kStreamDdgManifold) return parse_ddg_manifold(b, fit_to_view);
+
+    const uint32_t w1 = load_pod<uint32_t>(b, 4), w2 = load_pod<uint32_t>(b, 8), w3 = load_pod<uint32_t>(b, 12);
+    const uint64_t size = b.size();
+    if (w1 == 1 && size >= 20 && w2 != 0 && w3 != 0 &&
+        size == 20 + uint64_t{w2} * 36 + uint64_t{w3} * 16 + uint64_t{load_pod<uint32_t>(b, 16)} * 20) {
+        return parse_halfedge_dump(b);
+    }
+    if (w1 != 0 && w2 != 0 && size == 12 + uint64_t{w1} * 20 + uint64_t{w2} * 12) return parse_sculpt_export(b);
+    if (w2 != 0 && w3 != 0 && size == 16 + uint64_t{w2} * 12 + uint64_t{w3} * 12) return parse_plain(b);
+    throw std::runtime_error("BDB1 file is not a mesh this version can read, or it is truncated");
+}
+
+std::vector<uint8_t> HalfEdgeMesh::to_bdb_bytes() const {
+    if (vertices.empty() || indices.empty()) throw std::runtime_error("Cannot save an empty mesh");
+    std::vector<uint8_t> out;
+    auto put = [&out](const auto& v) {
+        const size_t at = out.size();
+        out.resize(at + sizeof(v));
+        std::memcpy(out.data() + at, &v, sizeof(v));
+    };
+
+    struct Edge {
+        uint32_t a, b;
+        float weight;
+    };
+    std::vector<Edge> cotan;
+    for (uint32_t he = 0; he < halfedges.size(); ++he) {
+        const uint32_t twin = halfedges[he].twin;
+        if (twin != UINT32_MAX && twin < he) continue; // each edge once
+        cotan.push_back({indices[he], halfedges[he].vertex, cotan_weight(he)});
+    }
+    const bool atoms = std::any_of(vertices.begin(), vertices.end(), [](const auto& v) { return v.atomic_number != 0; });
+
+    Vec3 lo = vertices[0].position, hi = lo;
+    for (const auto& v : vertices) {
+        lo = {std::min(lo.x, v.position.x), std::min(lo.y, v.position.y), std::min(lo.z, v.position.z)};
+        hi = {std::max(hi.x, v.position.x), std::max(hi.y, v.position.y), std::max(hi.z, v.position.z)};
+    }
+    out.insert(out.end(), {'B', 'D', 'B', '1'});
+    put(kStreamDdgManifold);
+    put(static_cast<uint16_t>(kFlagDeltaEncoded | kFlagCotanWeights | (atoms ? kFlagAtomicNumbers : 0)));
+    put(static_cast<uint32_t>(vertices.size()));
+    put(static_cast<uint32_t>(indices.size() / 3));
+    put(static_cast<uint32_t>(cotan.size()));
+    put(lo);
+    put(hi);
+
+    // Delta against what the reader will have reconstructed, so rounding never accumulates.
+    Vec3 decoded;
+    for (const auto& v : vertices) {
+        const Vec3 delta = v.position - decoded;
+        put(delta);
+        decoded = decoded + delta;
+    }
+    for (uint32_t i : indices) put(i);
+    for (const auto& e : cotan) put(e);
+    if (atoms) for (const auto& v : vertices) out.push_back(v.atomic_number);
+    return out;
+}
+
+void HalfEdgeMesh::save_bdb(const std::string& filepath) const {
+    const auto bytes = to_bdb_bytes();
+    std::ofstream out(filepath, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    if (!out) throw std::runtime_error("Failed to write " + filepath);
 }
 
 } // namespace bwgf::scene

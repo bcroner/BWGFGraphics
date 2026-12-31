@@ -1,0 +1,20 @@
+// One explicit step of heat flow on a closed mesh:
+//     u += dt * (cotangent Laplacian of u) / dual area
+// Dispatch with dispatch_ddg. Slot 3 holds the current values (one vec4 per vertex, value
+// in x) and slot 2 receives the next ones. Push constant 0 is dt.
+
+@ddg_eval
+fn heat_step(v: ddg_vertex, first: ddg_halfedge, mesh: u32, dt: f32) -> vec4 {
+    var flow = 0.0;
+    var he = first;
+    while true {
+        // he leaves v, so the exterior derivative along it is u(neighbor) - u(v).
+        flow += ddg_cotan_weight(v, he) * ddg_exterior_deriv(he, 3);
+        // Cross the edge, then step to the next half-edge leaving v.
+        he = ddg_fetch_halfedge(mesh, ddg_fetch_halfedge(mesh, he.twin).next);
+        if he.index == first.index {
+            break;
+        }
+    }
+    return vec4(buffer_load(3, v.index).x + dt * flow / v.dual_area, 0.0, 0.0, 1.0);
+}

@@ -4,82 +4,100 @@
 #include "bwgf/bwgsl_compiler.hpp"
 #include <fstream>
 #include <iostream>
-#include <sstream>
+#include <iterator>
 #include <string>
 
-int main(int argc, char** argv) {
-    std::ifstream in("shaders/ddg_surface.bwgsl");
-    if (!in) {
-        std::cerr << "Could not open shaders/ddg_surface.bwgsl\n";
-        return 1;
-    }
-    std::ostringstream ss;
-    ss << in.rdbuf();
+#ifndef BWGF_SHADER_DIR
+#define BWGF_SHADER_DIR "shaders"
+#endif
 
-    bwgf::compiler::Compiler compiler;
-    auto bytecode = compiler.compile(ss.str()).serialize();
+namespace {
+
+constexpr uint32_t kWidth = 640, kHeight = 480;
+
+std::vector<uint8_t> compile(const std::string& name) {
+    for (const std::string& dir : {std::string("shaders"), std::string(BWGF_SHADER_DIR)}) {
+        std::ifstream in(dir + "/" + name);
+        if (!in) continue;
+        const std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        return bwgf::compiler::Compiler().compile(source).serialize();
+    }
+    throw std::runtime_error("Could not open shaders/" + name);
+}
+
+} // namespace
+
+// bwgf_demo [mesh.bdb | mesh.obj] [output prefix]
+// Renders one mesh four ways: the DDG surface shader through the rasterizer and through the
+// built-in ray tracer, then the full vertex/fragment and raygen/closesthit/miss pipelines.
+int main(int argc, char** argv) try {
+    const std::string mesh_path = argc >= 2 ? argv[1] : "";
+    const std::string prefix = argc >= 3 ? argv[2] : "render_3d";
 
     bwgf::Device device;
     auto backend = std::make_shared<bwgf::ref::ReferenceBackend>();
     device.attach_backend(backend);
 
-    std::string bdb_path = (argc >= 2) ? argv[1] : "";
-    std::string out_prefix = (argc >= 3) ? argv[2] : "build/render_3d";
-
-    bwgf::scene::HalfEdgeMesh mesh = bdb_path.empty()
-        ? bwgf::scene::HalfEdgeMesh::create_displaced_icosphere(3, 0.16f)
-        : bwgf::scene::HalfEdgeMesh::load_bdb(bdb_path);
-
-    uint32_t tri_count = static_cast<uint32_t>(mesh.indices.size() / 3);
+    bwgf::scene::HalfEdgeMesh mesh = mesh_path.empty()
+        ? bwgf::scene::HalfEdgeMesh::create_displaced_icosphere(4, 0.16f)
+        : bwgf::scene::HalfEdgeMesh::load(mesh_path);
+    const uint32_t tri_count = static_cast<uint32_t>(mesh.indices.size() / 3);
     std::cout << "[BWGF 3D] Loaded Half-Edge Mesh"
-              << (bdb_path.empty() ? " (Procedural Icosphere)" : (" from " + bdb_path))
+              << (mesh_path.empty() ? " (Procedural Icosphere)" : (" from " + mesh_path))
               << ": " << mesh.vertices.size() << " vertices, "
-              << mesh.halfedges.size() << " half-edges, "
-              << tri_count << " triangles\n";
+              << mesh.halfedges.size() << " half-edges, " << tri_count << " triangles\n";
 
-    auto mesh_handle = device.create_ddg_mesh({
-        static_cast<uint32_t>(mesh.vertices.size()),
-        static_cast<uint32_t>(mesh.halfedges.size()),
-        tri_count,
-        true, bdb_path.empty() ? "DisplacedIcosphere3D" : bdb_path
-    });
+    const auto mesh_handle = device.create_ddg_mesh({
+        static_cast<uint32_t>(mesh.vertices.size()), static_cast<uint32_t>(mesh.halfedges.size()), tri_count,
+        false, mesh_path.empty() ? "DisplacedIcosphere3D" : mesh_path});
     backend->register_scene_mesh(mesh_handle, std::move(mesh));
 
-    auto rt_raster = device.create_texture({640, 480, 1, 1, bwgf::PixelFormat::RGBA8_UNORM,
-                                            bwgf::ResourceState::RenderTarget, "RasterRT"});
-    auto rt_raytrace = device.create_texture({640, 480, 1, 1, bwgf::PixelFormat::RGBA8_UNORM,
-                                              bwgf::ResourceState::RenderTarget, "RayTraceRT"});
-    backend->register_render_target(rt_raster, 640, 480);
-    backend->register_render_target(rt_raytrace, 640, 480);
+    struct Pass {
+        const char* name;
+        const char* shader;
+        bwgf::PipelineKind kind;
+        bool rays;
+        bwgf::ResourceHandle target{bwgf::INVALID_HANDLE};
+    };
+    Pass passes[] = {{"raster", "ddg_surface.bwgsl", bwgf::PipelineKind::DDG, false},
+                     {"raytrace", "ddg_surface.bwgsl", bwgf::PipelineKind::DDG, true},
+                     {"lit", "lit_mesh.bwgsl", bwgf::PipelineKind::Graphics, false},
+                     {"mirror", "mirror_rays.bwgsl", bwgf::PipelineKind::RayTrace, true}};
 
-    bwgf::PipelineDesc pso_desc;
-    pso_desc.kind = bwgf::PipelineKind::DDG;
-    pso_desc.vertex_or_primary_ir = bytecode;
-    auto pso = device.create_pipeline(pso_desc);
-    backend->register_pipeline(*pso);
+    std::vector<std::unique_ptr<bwgf::CommandList>> recorded;
+    std::vector<const bwgf::CommandList*> lists;
+    for (Pass& pass : passes) {
+        bwgf::PipelineDesc desc;
+        desc.kind = pass.kind;
+        desc.vertex_or_primary_ir = compile(pass.shader);
+        const auto pso = device.create_pipeline(desc);
+        pass.target = device.create_texture({kWidth, kHeight, 1, 1, bwgf::PixelFormat::RGBA8_UNORM,
+                                             bwgf::ResourceState::RenderTarget, pass.name});
 
-    auto cmd_raster = device.create_command_list(bwgf::QueueType::Graphics);
-    cmd_raster->begin_render_pass(rt_raster, bwgf::INVALID_HANDLE, 0.04f, 0.05f, 0.09f, 1.0f);
-    cmd_raster->set_pipeline(*pso);
-    cmd_raster->bind_resource(0, mesh_handle);
-    cmd_raster->draw_indexed(tri_count * 3);
-    cmd_raster->end_render_pass();
-    cmd_raster->close();
+        auto cmd = device.create_command_list(pass.rays ? bwgf::QueueType::RayTrace : bwgf::QueueType::Graphics);
+        cmd->begin_render_pass(pass.target, bwgf::INVALID_HANDLE, 0.04f, 0.05f, 0.09f, 1.0f);
+        cmd->set_pipeline(*pso);
+        if (pass.rays) {
+            cmd->dispatch_rays(mesh_handle, kWidth, kHeight, 1);
+        } else {
+            cmd->bind_resource(0, mesh_handle);
+            cmd->draw_indexed(tri_count * 3);
+        }
+        cmd->end_render_pass();
+        cmd->close();
+        lists.push_back(cmd.get());
+        recorded.push_back(std::move(cmd));
+    }
 
-    auto cmd_rt = device.create_command_list(bwgf::QueueType::RayTrace);
-    cmd_rt->begin_render_pass(rt_raytrace, bwgf::INVALID_HANDLE, 0.04f, 0.05f, 0.09f, 1.0f);
-    cmd_rt->set_pipeline(*pso);
-    cmd_rt->dispatch_rays(mesh_handle, 640, 480, 1);
-    cmd_rt->end_render_pass();
-    cmd_rt->close();
-
-    const bwgf::CommandList* lists[] = {cmd_raster.get(), cmd_rt.get()};
-    uint64_t fence = device.submit(bwgf::QueueType::Graphics, lists);
+    const uint64_t fence = device.submit(bwgf::QueueType::Graphics, lists);
     device.wait_idle();
-
-    backend->save_ppm(rt_raster, out_prefix + "_raster.ppm");
-    backend->save_ppm(rt_raytrace, out_prefix + "_raytrace.ppm");
-    std::cout << "[BWGF Demo] Fence #" << fence << " complete -> "
-              << out_prefix << "_raster.ppm & " << out_prefix << "_raytrace.ppm\n";
+    for (const Pass& pass : passes) {
+        const std::string path = prefix + "_" + pass.name + ".ppm";
+        if (!backend->save_ppm(pass.target, path)) throw std::runtime_error("Failed to write " + path);
+        std::cout << "[BWGF Demo] Fence #" << fence << " complete -> " << path << "\n";
+    }
     return 0;
+} catch (const std::exception& e) {
+    std::cerr << "bwgf_demo: " << e.what() << "\n";
+    return 1;
 }
