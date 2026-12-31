@@ -2,9 +2,11 @@
 #include "bwgf/bwgf_ref_backend.hpp"
 #include "bwgf/bwgsl_compiler.hpp"
 #include "test.hpp"
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <utility>
 
 using namespace bwgf;
 using scene::HalfEdgeMesh;

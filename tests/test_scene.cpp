@@ -1,6 +1,7 @@
 #include "bwgf/bwgf_igdc.hpp"
 #include "bwgf/bwgf_scene3d.hpp"
 #include "test.hpp"
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <filesystem>

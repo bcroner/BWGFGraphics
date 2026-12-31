@@ -6,6 +6,7 @@
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <utility>
 
 #ifndef BWGF_SHADER_DIR
 #define BWGF_SHADER_DIR "shaders"
