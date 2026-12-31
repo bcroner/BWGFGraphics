@@ -19,7 +19,7 @@ jobs:
     name: ${{ matrix.os }}${{ matrix.sanitize == 'ON' && ' (sanitizers)' || '' }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBWGF_SANITIZE=${{ matrix.sanitize }}
@@ -38,7 +38,7 @@ jobs:
           cat > build/consumer/CMakeLists.txt <<'CMAKE'
           cmake_minimum_required(VERSION 3.20)
           project(consumer LANGUAGES CXX)
-          find_package(BWGFGraphics 0.6 REQUIRED)
+          find_package(BWGFGraphics 0.7 REQUIRED)
           add_executable(consumer consumer.cpp)
           target_link_libraries(consumer PRIVATE BWGF::core)
           CMAKE

@@ -640,12 +640,13 @@ HalfEdgeMesh parse_sculpt_export(std::span<const uint8_t> b) {
     return finish_mesh(pos, std::move(uvs), load_indices(b, 12 + size_t{nv} * 20, nf));
 }
 
-// The plain layout of BWGFGraphics 0.5: a 16-byte header, absolute positions, indices.
-HalfEdgeMesh parse_plain(std::span<const uint8_t> b) {
+// Absolute positions and indices after a 16-byte header (BWGFGraphics 0.5) or a 20-byte one
+// (BriansGameEngine, stream type 1).
+HalfEdgeMesh parse_plain(std::span<const uint8_t> b, size_t header) {
     const uint32_t nv = load_pod<uint32_t>(b, 8), nf = load_pod<uint32_t>(b, 12);
     std::vector<Vec3> pos(nv);
-    std::memcpy(pos.data(), b.data() + 16, size_t{nv} * sizeof(Vec3));
-    return finish_mesh(pos, {}, load_indices(b, 16 + size_t{nv} * 12, nf));
+    std::memcpy(pos.data(), b.data() + header, size_t{nv} * sizeof(Vec3));
+    return finish_mesh(pos, {}, load_indices(b, header + size_t{nv} * 12, nf));
 }
 
 } // namespace
@@ -733,7 +734,7 @@ HalfEdgeMesh HalfEdgeMesh::load_bdb(const std::string& filepath, bool fit_to_vie
 HalfEdgeMesh HalfEdgeMesh::from_bdb_bytes(std::span<const uint8_t> b, bool fit_to_view) {
     if (b.size() < 16 || std::memcmp(b.data(), "BDB1", 4) != 0) throw std::runtime_error("Not a BDB1 file");
 
-    // Four mesh layouts and the BriansDB media database share the BDB1 magic. The manifold
+    // Five mesh layouts and the BriansDB media database share the BDB1 magic. The manifold
     // names itself; the rest are recognised by a size only that layout can have.
     if (load_pod<uint16_t>(b, 4) == kStreamDdgManifold) return parse_ddg_manifold(b, fit_to_view);
 
@@ -744,7 +745,8 @@ HalfEdgeMesh HalfEdgeMesh::from_bdb_bytes(std::span<const uint8_t> b, bool fit_t
         return parse_halfedge_dump(b);
     }
     if (w1 != 0 && w2 != 0 && size == 12 + uint64_t{w1} * 20 + uint64_t{w2} * 12) return parse_sculpt_export(b);
-    if (w2 != 0 && w3 != 0 && size == 16 + uint64_t{w2} * 12 + uint64_t{w3} * 12) return parse_plain(b);
+    if (w2 != 0 && w3 != 0 && size == 16 + uint64_t{w2} * 12 + uint64_t{w3} * 12) return parse_plain(b, 16);
+    if (load_pod<uint16_t>(b, 4) == 1 && w2 != 0 && w3 != 0 && size == 20 + uint64_t{w2} * 12 + uint64_t{w3} * 12) return parse_plain(b, 20);
     throw std::runtime_error("BDB1 file is not a mesh this version can read, or it is truncated");
 }
 

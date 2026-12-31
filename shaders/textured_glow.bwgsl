@@ -1,0 +1,19 @@
+// A fragment shader that runs on BWGFGPU as well as on the reference backend:
+//     bwgslc --target=bwgfgpu shaders/textured_glow.bwgsl textured_glow.bin
+// It uses only what the rasterizer hands a pixel: uv, pixel and the vertex color.
+
+fn ring(p: vec2, radius: f32) -> f32 {
+    let d = abs(length(p) - radius);
+    return exp2(-12.0 * d);
+}
+
+@fragment
+fn main(uv: vec2, color: vec4) -> vec4 {
+    let p = 2.0 * uv - 1.0;
+    let base = bdb_decode_texel(0, uv) * color;
+    var glow = 0.0;
+    for (var i = 1; i <= 3; i += 1) {
+        glow += ring(p, 0.3 * f32(i)) * (0.75 + 0.25 * sin(12.0 * p.x + f32(i)));
+    }
+    return vec4(mix(base.rgb, vec3(1.0, 0.8, 0.4), saturate(0.6 * glow)), 1.0);
+}

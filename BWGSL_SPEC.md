@@ -113,6 +113,7 @@ Parameters are matched by type. An entry point may take any subset, in any order
 | the vertex stage's struct | interpolated varyings; integers and bools come from the first corner | fragment, ddg_eval |
 | `uv: vec2` | texture coordinate; screen position 0 to 1 in raygen | all but miss, compute |
 | `pixel: vec2` | pixel center | fragment, raygen, ddg_eval as a surface shader |
+| `color: vec4` | vertex color; white in the reference backend | fragment |
 | `position: vec3`, `normal: vec3` | surface point | same as `ddg_vertex` |
 | first `u32` | mesh handle | all but compute |
 | other scalars | push constants, in order from word 0 | all but compute |
@@ -145,7 +146,7 @@ Registers are 128 bits. Scalars and vectors take one, matrices one per column, a
 
 ## 9. BDB1 mesh files
 
-`HalfEdgeMesh::load_bdb` reads four layouts that share the `BDB1` magic. All are little-endian.
+`HalfEdgeMesh::load_bdb` reads five layouts that share the `BDB1` magic. All are little-endian.
 
 | Layout | Written by | Recognized by |
 | :--- | :--- | :--- |
@@ -153,9 +154,28 @@ Registers are 128 bits. Scalars and vectors take one, matrices one per column, a
 | Half-edge dump, version 1: explicit vertex, face and half-edge records | BWGF3DModelingTool `BriansDBBridge` | version 1 and exact size |
 | Sculpt export: 12-byte header, delta positions with texture coordinates | BWGF3DModelingTool `ConformalUvAndBdbExporter` | exact size |
 | Plain: 16-byte header, absolute positions | BWGFGraphics 0.5 | exact size |
+| Generated: 20-byte header, absolute positions | BriansGameEngine | stream type `0x0001` and exact size |
 
 A BriansDB media database also starts with `BDB1`. It is not a mesh, and loading one is an error.
 
 ## 10. IGDC word streams
 
 `enqueue_bdb_dma` moves 64-bit words. A word whose top byte is `0x01` is a run, with the count in bits 55 to 40 and the value in bits 39 to 0. Any other word is a literal. `HardwareDecompress` expands runs in transit; `PassThroughCompressed` stores the stream as it is. Textures use one RGBA8 texel per word, in the low half. A mesh destination takes a whole BDB1 mesh file.
+
+## 11. The BWGFGPU target
+
+`gpu_codegen::compile` and `bwgslc --target=bwgfgpu` turn one `@fragment` or `@compute` entry point into instructions for BWGFGPU's shader cores (instruction set: `docs/PROGRAMMING.md` in that repository).
+
+**Numbers.** `f32` becomes Q16.16 fixed point: steps of 1/65536, from -32768 to 32768. Constants outside that range are an error. Sums and products that leave it wrap; division, conversion and `exp2` saturate. `length` and `normalize` scale their input first, so vectors of any representable size work. `pow` of a negative base gives zero.
+
+**Inputs.** Fragment: `uv`, `pixel`, `color`, and scalars. As on the reference backend, the first `u32` is the mesh handle, here always zero, and the other scalars are push constants. Compute: up to three `u32`, the invocation id.
+
+**Memory**, as 64-bit scratchpad word addresses:
+
+- Push constants start at `0x24000`, one per word in the low 32 bits, Q16.16 for `f32`.
+- Each buffer slot needs an address, given with `Options::buffers` or `--buffer=slot=word`, and must be a constant in the shader. An element takes two words: `{y, x}` then `{w, z}`, each Q16.16.
+- `bdb_decode_texel` samples the full-size level of the 64x64 texture, whatever handle it is given.
+
+**Compute size.** Multiply the group counts by `Program::workgroup` to get the grid for `CMD_DISPATCH_COMPUTE`.
+
+**Limits.** 1,024 instructions, 236 registers in use at once, and 65,535 instructions run per invocation. Not available: other stages, mesh geometry and curvature, camera and light values, `instance_id`, and `trace_ray`.

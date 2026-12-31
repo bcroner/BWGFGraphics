@@ -110,6 +110,7 @@ Vec4f to_color(const Register& r, DataType type) {
 struct Sources {
     std::span<const Register> vertex, halfedge, face, ray, payload, varyings;
     Register tlas{}, mesh{}, uv{}, pixel{}, position{}, normal{};
+    Register color = Register::scalar(1.0f);
     bool has_uv{false}, has_pixel{false}, has_surface{false};
     std::span<const uint32_t> push_constants;
 };
@@ -146,6 +147,10 @@ public:
                 case DataType::Vec3:
                     if (p.name == "position" && available.has_surface) single(&Sources::position);
                     else if (p.name == "normal" && available.has_surface) single(&Sources::normal);
+                    else unavailable(fn, p);
+                    break;
+                case DataType::Vec4: // meshes here carry no vertex colors, so every corner is white
+                    if (p.name == "color" && available.has_pixel && available.has_surface) single(&Sources::color);
                     else unavailable(fn, p);
                     break;
                 case DataType::U32:

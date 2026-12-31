@@ -478,6 +478,7 @@ TEST(misuse_is_reported) {
 
     const auto m = rig.mesh(quad());
     CHECK_THROWS(rig.draw(m, "@fragment fn f(ray: ray_desc) -> vec4 { return vec4(1); }"), "'ray: ray_desc' is not available in the fragment stage");
+    CHECK_NEAR(at(rig.draw(m, "@fragment fn f(color: vec4) -> vec4 { return 0.5 * color; }"), 32, 32).y, 0.5, 0);
     CHECK_THROWS(rig.trace(m, "@raygen fn f(normal: vec3) -> vec4 { return vec4(1); }"), "'normal: vec3' is not available in the raygen stage");
     CHECK_THROWS(rig.draw(m, "@miss fn f(p: ray_payload) -> ray_payload { return p; }"), "no vertex, fragment or ddg_eval");
     CHECK_THROWS(rig.draw(m, "@fragment fn f() -> vec4 { return buffer_load(9, 0); }"), "no buffer is bound at slot 9");

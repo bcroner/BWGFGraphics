@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(BWGFGraphics VERSION 0.6.0 LANGUAGES CXX)
+project(BWGFGraphics VERSION 0.7.0 LANGUAGES CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(BWGF_TOP_LEVEL ON)
@@ -24,6 +24,7 @@ add_library(bwgf_core STATIC
     src/bwgf_scene3d.cpp
     src/bwgf_shader_vm.cpp
     src/bwgf_ref_backend.cpp
+    src/bwgf_gpu_codegen.cpp
 )
 add_library(BWGF::core ALIAS bwgf_core)
 set_target_properties(bwgf_core PROPERTIES EXPORT_NAME core)
@@ -68,6 +69,7 @@ if(BWGF_BUILD_TESTS)
         tests/test_compiler.cpp
         tests/test_scene.cpp
         tests/test_backend.cpp
+        tests/test_gpu_codegen.cpp
     )
     target_link_libraries(bwgf_tests PRIVATE bwgf_core)
     target_compile_definitions(bwgf_tests PRIVATE BWGF_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
@@ -76,10 +78,14 @@ if(BWGF_BUILD_TESTS)
     add_test(NAME unit COMMAND bwgf_tests)
     add_test(NAME risc_self_test COMMAND bwgf_risc --self-test)
     add_test(NAME demo COMMAND bwgf_demo)
-    foreach(shader ddg_surface lit_mesh mirror_rays heat_step fill_gradient)
+    foreach(shader ddg_surface lit_mesh mirror_rays heat_step fill_gradient textured_glow)
         add_test(NAME bwgslc_${shader}
             COMMAND bwgslc ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}.bwgsl ${CMAKE_CURRENT_BINARY_DIR}/${shader}.bwgir)
     endforeach()
+    add_test(NAME bwgslc_gpu_fragment COMMAND bwgslc --target=bwgfgpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/textured_glow.bwgsl ${CMAKE_CURRENT_BINARY_DIR}/textured_glow.bin)
+    add_test(NAME bwgslc_gpu_compute COMMAND bwgslc --target=bwgfgpu --buffer=0=0x24100
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fill_gradient.bwgsl ${CMAKE_CURRENT_BINARY_DIR}/fill_gradient.bin)
 endif()
 
 if(BWGF_INSTALL)

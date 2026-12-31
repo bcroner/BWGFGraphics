@@ -199,6 +199,10 @@ TEST(bdb_other_layouts) {
     plain.put(kMagic).put(uint32_t{0}).put(uint32_t{4}).put(uint32_t{4}).put(p).put(tri);
     check(plain);
 
+    Bytes engine; // BriansGameEngine generated assets
+    engine.put(kMagic).put(uint16_t{1}).put(uint16_t{0}).put(uint32_t{4}).put(uint32_t{4}).put(uint32_t{0}).put(p).put(tri);
+    check(engine);
+
     Bytes sculpt; // ConformalUvAndBdbExporter
     sculpt.put(kMagic).put(uint32_t{4}).put(uint32_t{4});
     Vec3 prev;

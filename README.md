@@ -19,9 +19,10 @@ ctest --test-dir build --output-on-failure
 ./build/bwgf_demo model.bdb out       # any .bdb or .obj mesh
 ./build/bwgslc shaders/lit_mesh.bwgsl lit_mesh.bwgir
 ./build/bwgslc --dump shaders/lit_mesh.bwgsl    # read the bytecode
+./build/bwgslc --target=bwgfgpu shaders/textured_glow.bwgsl textured_glow.bin   # BWGFGPU machine code
 ```
 
-To use it from another project, either `add_subdirectory(BWGFGraphics)` or install it and call `find_package(BWGFGraphics 0.6)`. Link `BWGF::core`.
+To use it from another project, either `add_subdirectory(BWGFGraphics)` or install it and call `find_package(BWGFGraphics 0.7)`. Link `BWGF::core`.
 
 ## A shader
 
@@ -46,6 +47,7 @@ The language has vectors, matrices, structs, helper functions, `if`, `while`, `f
 | Half-edge meshes, curvature, BVH, `.obj` and `.bdb` files | `include/bwgf/bwgf_scene3d.hpp` |
 | Reference backend and shader VM | `include/bwgf/bwgf_ref_backend.hpp` |
 | IGDC word stream used by BWGFGPU's DMA engine | `include/bwgf/bwgf_igdc.hpp` |
+| Code generator for BWGFGPU's shader cores | `include/bwgf/bwgf_gpu_codegen.hpp` |
 | BWGF-IR, a separate header-only 32-bit RISC layer | `include/bwgf_ir.hpp`, `bwgf_risc_vm.hpp`, `bwgf_ddg_manifold.hpp`, `ddg_bdb_adapter.hpp` |
 
 | Example shader | Shows |
@@ -54,15 +56,22 @@ The language has vectors, matrices, structs, helper functions, `if`, `while`, `f
 | `lit_mesh.bwgsl` | vertex and fragment stages with varyings |
 | `mirror_rays.bwgsl` | recursive reflections and shadow rays |
 | `heat_step.bwgsl` | heat flow on a surface by walking half-edges |
-| `fill_gradient.bwgsl` | compute writing a buffer |
+| `fill_gradient.bwgsl` | compute writing a buffer; runs on BWGFGPU |
+| `textured_glow.bwgsl` | fragment shader with a texture and a loop; runs on BWGFGPU |
 
 ## Status
 
 The reference backend implements every shader stage and command, and it is the only backend in this repository.
 
-- **Running on BWGFGPU.** BWGI does not yet compile to BWGFGPU's instruction set. That core has no instruction to pick, rearrange or combine vector lanes, which nearly every BWGSL shader needs. Until it gains one, program it with the assembler in the BWGFGPU repository.
+- **Running on BWGFGPU.** `bwgslc --target=bwgfgpu` compiles `@fragment` and `@compute` shaders. The BWGFGPU repository runs them on its simulated hardware and compares the results with the reference VM (`make bwgsl`). A pixel there receives `uv`, `pixel` and `color`; its rasterizer does not pass on normals, positions or curvature, so shaders that use mesh geometry, the camera, or `trace_ray` are refused with an error that says why.
 - **BriansDB archives.** The DMA path decodes the word-level IGDC stream BWGFGPU's hardware decodes. BriansDB's full archival codec and media databases stay in the BriansDB repository.
 - **Speed.** The reference backend is single-threaded and written to be correct. Use it for tests, previews and tools.
+
+## Changes in 0.7.0
+
+- Code generator for BWGFGPU, and `bwgslc --target=bwgfgpu`.
+- `load_bdb` reads the 20-byte-header meshes BriansGameEngine generates.
+- Fragment shaders can take `color: vec4`, the vertex color. It is white in the reference backend, whose meshes have none.
 
 ## Changes in 0.6.0
 
