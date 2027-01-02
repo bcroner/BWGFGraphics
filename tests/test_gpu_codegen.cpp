@@ -54,6 +54,13 @@ TEST(gpu_buffers_and_errors) {
     for (uint64_t w : p.code) stores += field(w, 56) == 0x41 && (w & 0x3FFFE) == 0x24100;
     CHECK(stores == 2); // the element's two words
     CHECK_THROWS(generate(store), "buffer slot 2, which has no address");
+    // the surface: position and normal come from register 253
+    {
+        const auto surf = generate("@fragment fn main(position: vec3, normal: vec3) -> vec4 { return vec4(position * normal.z, 1); }");
+        bool reads_surface = false;
+        for (uint64_t w : surf.code) reads_surface |= field(w, 56) == 0x09 && field(w, 40) == 253;   // SHUF from v253
+        CHECK(reads_surface);
+    }
     CHECK_THROWS(generate("@fragment fn main(v: ddg_vertex) -> vec4 { return vec4(v.uv, 0, 1); }"), "composite parameter");
     CHECK_THROWS(generate("@miss fn main(p: ray_payload) -> ray_payload { return p; }"), "BWGFGPU runs @fragment and @compute");
 }

@@ -168,7 +168,7 @@ A BriansDB media database also starts with `BDB1`. It is not a mesh, and loading
 
 **Numbers.** `f32` becomes Q16.16 fixed point: steps of 1/65536, from -32768 to 32768. Constants outside that range are an error. Sums and products that leave it wrap; division, conversion and `exp2` saturate. `length` and `normalize` scale their input first, so vectors of any representable size work. `pow` of a negative base gives zero.
 
-**Inputs.** Fragment: `uv`, `pixel`, `color`, and scalars. As on the reference backend, the first `u32` is the mesh handle, here always zero, and the other scalars are push constants. Compute: up to three `u32`, the invocation id.
+**Inputs.** Fragment: `uv`, `pixel`, `color`, `position`, `normal`, and scalars. `position` is the pixel's centre and its depth, in pixels (depth above 32767 reads as 32767). `normal` is the triangle's, one for all its pixels, of length 1 and turned to face the viewer: vertex normals are not interpolated. As on the reference backend, the first `u32` is the mesh handle, here always zero, and the other scalars are push constants. Compute: up to three `u32`, the invocation id.
 
 **Memory**, as 64-bit scratchpad word addresses:
 

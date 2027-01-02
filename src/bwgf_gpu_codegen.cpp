@@ -40,6 +40,7 @@ constexpr Reg kScratchBase = 236;  // 236..249 hold intermediate values of one o
 constexpr Reg kPosition = 250;     // {0, z, y, x} in a compute dispatch, packed pixel positions when drawing
 constexpr Reg kTexcoord = 251;     // {mip, v, u} in texels
 constexpr Reg kColor = 252;        // interpolated vertex color, RGBA8
+constexpr Reg kSurface = 253;      // lanes 0..2 the triangle's unit normal, lane 3 the pixel's depth as an integer
 constexpr Reg kOutput = 254;
 constexpr Reg kZero = 255;
 constexpr uint32_t kMaxInstructions = 1024;
@@ -241,7 +242,7 @@ private:
             if (p.type == DataType::U32 && !mesh_given) mesh_given = true;
             else ++scalars;
         }
-        if (!param) unsupported("a composite parameter (only scalars, and uv, pixel and color, reach its shaders)");
+        if (!param) unsupported("a composite parameter (only scalars, and uv, pixel, color, position and normal, reach its shaders)");
 
         if (fn_.stage == ir::ShaderStage::Compute) { // u32 x, y, z
             const uint32_t axis = in.imm;
@@ -263,6 +264,19 @@ private:
             emit(Hw::Add, dst, temp(Hw::Or, x, y), constant(kOne / 2));
         } else if (param->type == DataType::Vec4 && name == "color") {
             emit(Hw::Unpack, dst, kColor);
+        } else if (param->type == DataType::Vec3 && name == "normal") {
+            // One normal per triangle, of length 1, turned to face the viewer (z <= 0).
+            emit(Hw::Shuffle, dst, kSurface, kZero, lanes(0, 1, 2, 8));
+        } else if (param->type == DataType::Vec3 && name == "position") {
+            // x and y as for `pixel`; z is the depth in the same units, which fixed point holds up to 32767.
+            emit(Hw::Shuffle, dst, kSurface, kZero, lanes(8, 8, 3, 8));
+            emit(Hw::Min, dst, dst, constant(0x7FFF));
+            emit(Hw::Shl, dst, dst, kZero, 16);
+            const Reg packed = temp(Hw::Shuffle, kPosition, kZero, lanes(1, 1, 8, 8));
+            const Reg x = temp(Hw::Shl, temp(Hw::Shuffle, packed, kZero, lanes(0, 8, 8, 8)), kZero, 16);
+            const Reg y = temp(Hw::Shuffle, temp(Hw::And, packed, constant(0xFFFF0000)), kZero, lanes(8, 1, 8, 8));
+            const Reg xy = temp(Hw::Add, temp(Hw::Or, x, y), constant(kOne / 2));
+            emit(Hw::Or, dst, dst, temp(Hw::Shuffle, xy, kZero, lanes(0, 1, 8, 8)));
         } else if (ir::lane_count(param->type) == 1 && param->type != DataType::AccelStruct) {
             if (param->type == DataType::U32 && !mesh_given) constant_to(dst, 0); // the mesh handle: nothing to refer to
             else emit(Hw::Load, dst, kZero, 0, options_.push_constants + scalars);
